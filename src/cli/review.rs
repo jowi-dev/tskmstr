@@ -276,6 +276,16 @@ fn review_run_model(deps: &ReviewFixDeps<'_>, lane: &str) -> String {
         .model
 }
 
+/// `prepared` with the configured `[work.agent_env]` (GitHub issue #274) in
+/// front of its own variables, which win a clash. Both the headless spawn and
+/// the tmux-hosted window apply the invocation's `env_set`.
+fn with_agent_env(deps: &ReviewFixDeps<'_>, mut prepared: PreparedRun) -> PreparedRun {
+    let own = std::mem::take(&mut prepared.invocation.env_set);
+    prepared.invocation.env_set =
+        crate::work::model::ModelDefaults::from_optional(deps.config).launch_env(own);
+    prepared
+}
+
 /// The `repo` a fix pass or auto-review round on `lane_run`'s ticket stamps
 /// as its memory-estimate key (GitHub issue #156): the repo the lane row
 /// recorded, so the follow-up keys on the same repo as the lane run it
@@ -548,6 +558,7 @@ fn dispatch_fix(
         dispatch.run_mode(),
         deps.runner,
     )?;
+    let prepared = with_agent_env(deps, prepared);
 
     if dispatch == Dispatch::Interactive {
         let target = target
@@ -996,6 +1007,7 @@ impl AutoReviewOps for CliAutoReviewOps<'_, '_> {
             deps.runner,
         )
         .map_err(|e| AutoReviewError::step("review", e))?;
+        let prepared = with_agent_env(deps, prepared);
         self.record_loop_pid(prepared.run_id, "review")?;
         launch_in_ticket_session(deps, self.paths, &target, &prepared)
             .map_err(|e| AutoReviewError::step("review", e))?;
@@ -1844,6 +1856,72 @@ mod tests {
 
         let printed = String::from_utf8(out).unwrap();
         assert!(printed.contains("window    tm-proj-proj-1:fix-2"));
+    }
+
+    /// GitHub issue #274: a fix pass gets `[work.agent_env]` along with its
+    /// own run id.
+    #[test]
+    fn fix_interactive_passes_the_configured_agent_env() {
+        let (tmp, run_store, worktree) = setup();
+        seed_lane_run(&run_store, &worktree);
+
+        let git = FakeGitOps::new();
+        let gh = FakeGhCli::new();
+        let spawner = FakeProcessSpawner::success(canned_json());
+        let clock = FakeClock((2026, 8, 18, 10, 0, 0));
+        let vdiff = FakeVdiffOps::with_export(Ok("## src/foo.rs\n\ncomment".to_string()));
+        let detach = FakeDetachSpawner::new(4242);
+        let tmux = FakeTmuxOps::new();
+        let current_exe = PathBuf::from("/usr/local/bin/tm");
+        let run_db_path = tmp.path().join("runs.db");
+        let config = config_with("[work.agent_env]\nTMPDIR = \"/shared/tmp/\"\n");
+        let deps = ReviewFixDeps {
+            git: &git,
+            gh: &gh,
+            spawner: &spawner,
+            run_store: &run_store,
+            clock: &clock,
+            vdiff: &vdiff,
+            detach: &detach,
+            current_exe: &current_exe,
+            run_db_path: &run_db_path,
+            tmux: &tmux,
+            backend_identity: test_identity(),
+            runner: &ClaudeRunner,
+            config: Some(&config),
+            admission: AdmissionDeps::off(),
+            sleeper: &crate::work::review_watch::FakeSleeper::default(),
+        };
+        let paths = paths(&tmp);
+        let mut out = Vec::new();
+
+        fix(
+            &deps,
+            &paths,
+            "PROJ-1",
+            Dispatch::Interactive,
+            LaunchOrigin::Human,
+            &mut out,
+        )
+        .unwrap();
+
+        let env = tmux
+            .calls()
+            .iter()
+            .find_map(|call| match call {
+                TmuxCall::NewSessionWithCommand { env, .. }
+                | TmuxCall::NewWindowWithCommand { env, .. } => Some(env.clone()),
+                _ => None,
+            })
+            .expect("a fix window was launched");
+        assert!(
+            env.contains(&("TMPDIR".to_string(), "/shared/tmp/".to_string())),
+            "{env:?}"
+        );
+        assert!(
+            env.iter().any(|(k, _)| k == "TSKMSTR_SESSION_RUN_ID"),
+            "{env:?}"
+        );
     }
 
     #[test]
