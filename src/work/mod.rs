@@ -5,6 +5,7 @@
 //! [`detach`] for the detached path's design.
 
 pub mod admission;
+pub mod agent_env;
 pub mod audit;
 pub mod auto_merge;
 pub mod auto_review;
