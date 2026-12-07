@@ -1080,7 +1080,7 @@ fn open_agent_window(
         session_key,
         MERGE_WINDOW_BASE,
         dir,
-        &invocation.env_set,
+        &deps.model_defaults.launch_env(invocation.env_set.clone()),
         &command,
     )?;
 
@@ -1241,7 +1241,7 @@ fn start_memory_session(
         session_key,
         MERGE_MEMORY_WINDOW_BASE,
         repo_root,
-        &invocation.env_set,
+        &deps.model_defaults.launch_env(invocation.env_set.clone()),
         &command,
     )?;
 
@@ -3328,6 +3328,7 @@ mod tests {
         merge_cfg: MergeConfig,
         work_default_model: Option<String>,
         models: crate::config::ModelsConfig,
+        agent_env: BTreeMap<String, String>,
         status_on_merge: Option<String>,
         allow_red_base: bool,
         _worktree_dirs: Vec<tempfile::TempDir>,
@@ -3402,6 +3403,7 @@ mod tests {
                 },
                 work_default_model: None,
                 models: crate::config::ModelsConfig::default(),
+                agent_env: BTreeMap::new(),
                 status_on_merge: None,
                 allow_red_base: false,
                 _worktree_dirs: Vec::new(),
@@ -3464,7 +3466,7 @@ mod tests {
                 model_defaults: crate::work::model::ModelDefaults {
                     work_default: self.work_default_model.as_deref(),
                     models: &self.models,
-                    agent_env: &crate::work::model::NO_AGENT_ENV,
+                    agent_env: &self.agent_env,
                 },
                 status_on_merge: self.status_on_merge.as_deref(),
                 state_dir: &self.state_dir,
@@ -4375,6 +4377,28 @@ mod tests {
         assert!(conflict_rows(&fx).is_empty());
         assert!(window_env(&fx).is_empty());
         assert!(!conflict_prompt_file(&fx, "PROJ-1").contains("tm runs register"));
+    }
+
+    /// GitHub issue #274: the conflict session gets `[work.agent_env]`
+    /// ahead of its own run id.
+    #[test]
+    fn conflict_session_gets_the_configured_agent_env() {
+        let mut fx = batch_fixture(&[BatchTicket::Conflict { resolves: true }; 2]);
+        fx.agent_env = BTreeMap::from([("TMPDIR".to_string(), "/shared/tmp/".to_string())]);
+
+        let (result, _out) = run_batch(&fx.deps(), &keys(2));
+
+        result.unwrap();
+        let env = window_env(&fx);
+        assert_eq!(
+            env.first(),
+            Some(&("TMPDIR".to_string(), "/shared/tmp/".to_string())),
+            "{env:?}"
+        );
+        assert!(
+            env.iter().any(|(k, _)| k == "TSKMSTR_SESSION_RUN_ID"),
+            "{env:?}"
+        );
     }
 
     #[test]
