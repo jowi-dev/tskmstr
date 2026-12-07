@@ -852,10 +852,8 @@ mod tests {
             dir: Some("/repo/axiom".to_string()),
             ..ReviewWatchConfig::default()
         };
-        let agent_env = std::collections::BTreeMap::from([(
-            "TMPDIR".to_string(),
-            "/shared/tmp/".to_string(),
-        )]);
+        let agent_env =
+            std::collections::BTreeMap::from([("TMPDIR".to_string(), "/shared/tmp/".to_string())]);
         let models = crate::config::ModelsConfig::default();
         let defaults = crate::work::model::ModelDefaults {
             work_default: None,
@@ -892,7 +890,8 @@ mod tests {
             "{env:?}"
         );
         assert!(
-            env.iter().any(|(k, _)| k == crate::work::audit::SESSION_RUN_ID_ENV),
+            env.iter()
+                .any(|(k, _)| k == crate::work::audit::SESSION_RUN_ID_ENV),
             "{env:?}"
         );
     }

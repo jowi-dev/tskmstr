@@ -1032,8 +1032,14 @@ fn wake_and_attach<B: Backend>(
     session_name: &str,
     sessions_dir: &std::path::Path,
 ) -> String {
-    let woke = match wake_hibernated(admission, store, tmux, agent_env, session_name, sessions_dir)
-    {
+    let woke = match wake_hibernated(
+        admission,
+        store,
+        tmux,
+        agent_env,
+        session_name,
+        sessions_dir,
+    ) {
         Ok(woke) => woke,
         Err(refusal) => return refusal,
     };

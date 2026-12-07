@@ -716,10 +716,8 @@ mod tests {
             prompt_file: None,
             model: None,
         };
-        let agent_env = std::collections::BTreeMap::from([(
-            "TMPDIR".to_string(),
-            "/shared/tmp/".to_string(),
-        )]);
+        let agent_env =
+            std::collections::BTreeMap::from([("TMPDIR".to_string(), "/shared/tmp/".to_string())]);
         let models = crate::config::ModelsConfig::default();
         let defaults = crate::work::model::ModelDefaults {
             work_default: None,
@@ -749,10 +747,7 @@ mod tests {
             Some(&("TMPDIR".to_string(), "/shared/tmp/".to_string())),
             "{env:?}"
         );
-        assert!(
-            env.iter().any(|(k, _)| k == SESSION_RUN_ID_ENV),
-            "{env:?}"
-        );
+        assert!(env.iter().any(|(k, _)| k == SESSION_RUN_ID_ENV), "{env:?}");
     }
 
     #[test]

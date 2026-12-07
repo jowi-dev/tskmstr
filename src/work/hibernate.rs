@@ -572,10 +572,8 @@ mod tests {
         let store = open_store(dir.path());
         let id = hibernated_run(&store);
         let tmux = FakeTmuxOps::new().with_pane_pid(Ok(Some(9191)));
-        let agent_env = std::collections::BTreeMap::from([(
-            "TMPDIR".to_string(),
-            "/shared/tmp/".to_string(),
-        )]);
+        let agent_env =
+            std::collections::BTreeMap::from([("TMPDIR".to_string(), "/shared/tmp/".to_string())]);
 
         wake_session(
             &crate::work::admission::AdmissionDeps::off(),

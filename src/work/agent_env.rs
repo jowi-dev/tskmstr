@@ -107,9 +107,7 @@ pub fn resolve(configured: &BTreeMap<String, String>) -> Vec<(String, String)> {
 /// Elsewhere, or when `getconf` fails, it is `/tmp`.
 pub fn system_temp_dir() -> String {
     if cfg!(target_os = "macos")
-        && let Ok(output) = Command::new("getconf")
-            .arg("DARWIN_USER_TEMP_DIR")
-            .output()
+        && let Ok(output) = Command::new("getconf").arg("DARWIN_USER_TEMP_DIR").output()
         && output.status.success()
     {
         let dir = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -184,10 +182,9 @@ mod tests {
 
     #[test]
     fn resolve_with_substitutes_the_sentinel_and_keeps_other_values() {
-        let resolved = resolve_with(
-            &map(&[("TMPDIR", SYSTEM_TMP), ("FOO", "bar")]),
-            &|| "/var/folders/xy/T/".to_string(),
-        );
+        let resolved = resolve_with(&map(&[("TMPDIR", SYSTEM_TMP), ("FOO", "bar")]), &|| {
+            "/var/folders/xy/T/".to_string()
+        });
         assert_eq!(
             resolved,
             vec![pair("FOO", "bar"), pair("TMPDIR", "/var/folders/xy/T/")]

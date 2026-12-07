@@ -397,10 +397,8 @@ mod tests {
     #[test]
     fn the_session_gets_the_configured_agent_env() {
         let mut fx = Fixture::new();
-        fx.agent_env = std::collections::BTreeMap::from([(
-            "TMPDIR".to_string(),
-            "/shared/tmp/".to_string(),
-        )]);
+        fx.agent_env =
+            std::collections::BTreeMap::from([("TMPDIR".to_string(), "/shared/tmp/".to_string())]);
         let mut out = Vec::new();
 
         start_defect_session(&fx.deps(), &retro(None, None), &mut out).expect("started");

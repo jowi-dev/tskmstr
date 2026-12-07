@@ -7731,10 +7731,8 @@ mod tests {
 
     #[test]
     fn agent_env_parses_a_table_of_variables() {
-        let cfg = load_global_work(
-            "[work.agent_env]\nTMPDIR = \"@system-tmp\"\nFOO = \"bar\"",
-        )
-        .expect("should load");
+        let cfg = load_global_work("[work.agent_env]\nTMPDIR = \"@system-tmp\"\nFOO = \"bar\"")
+            .expect("should load");
         assert_eq!(
             cfg.work.agent_env,
             BTreeMap::from([

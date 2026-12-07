@@ -624,10 +624,8 @@ mod tests {
     fn launch_passes_the_configured_agent_env_to_tmux() {
         let fx = fixture();
         let tmux = FakeTmuxOps::new();
-        let agent_env = std::collections::BTreeMap::from([(
-            "TMPDIR".to_string(),
-            "/shared/tmp/".to_string(),
-        )]);
+        let agent_env =
+            std::collections::BTreeMap::from([("TMPDIR".to_string(), "/shared/tmp/".to_string())]);
         let models = crate::config::ModelsConfig::default();
         let deps = CoordinatorLaunchDeps {
             store: &fx.store,
