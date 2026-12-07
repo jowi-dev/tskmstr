@@ -869,9 +869,10 @@ pub struct RunSummary {
     pub status: RunStatus,
     /// Seconds since `started_at`.
     pub age_secs: i64,
-    /// Seconds since `ended_at`, or `None` while the run has not ended. The
-    /// board shows it as how long a blocked run has waited (GitHub issue
-    /// #277).
+    /// Seconds since `ended_at`, or `None` while the run has not ended.
+    /// Every ended run has it, including one reopened to an ended status
+    /// such as blocked. The board shows it as how long a blocked run has
+    /// waited (GitHub issue #277).
     pub ended_age_secs: Option<i64>,
     /// Seconds since the last heartbeat (or `started_at` if none), or
     /// `None` if the run has already ended.
@@ -2227,9 +2228,12 @@ impl RunStore {
     /// The precondition — the run's current status must be terminal (see
     /// [`RunStatus::is_terminal`]) — is enforced in the `UPDATE`'s `WHERE`
     /// clause itself, not just checked beforehand, so a concurrent writer
-    /// can't race a non-terminal row past this guard. Clears `ended_at`,
-    /// `pid`, and `heartbeat_at`: `ended_at` because a reopened run hasn't
-    /// ended, and `pid`/`heartbeat_at` because the process that owned them is
+    /// can't race a non-terminal row past this guard. Resets `ended_at`, and
+    /// clears `pid` and `heartbeat_at`. `ended_at` becomes now when `to` is
+    /// an ended status ([`RunStatus::has_ended`], such as blocked), so the
+    /// board ages the reopened run from the reopen. Otherwise it is cleared,
+    /// because the reopened run hasn't ended. `pid` and `heartbeat_at` are
+    /// cleared because the process that owned them is
     /// long gone — a stale pid or heartbeat from the *original* run would
     /// otherwise make the reopened row look like a live (or reapable) run
     /// that it isn't.
@@ -2254,14 +2258,16 @@ impl RunStore {
             .ok_or(RunStoreError::RunNotFound(run_id))?;
 
         let changes = self.conn.execute(
-            "UPDATE runs SET
-                status = ?1,
-                ended_at = NULL,
-                pid = NULL,
-                heartbeat_at = NULL
-             WHERE id = ?2
-               AND status IN ('done', 'failed', 'interrupted')",
-            params![to.as_str(), run_id],
+            &format!(
+                "UPDATE runs SET
+                    status = ?1,
+                    ended_at = CASE WHEN ?3 THEN {NOW_SQL} ELSE NULL END,
+                    pid = NULL,
+                    heartbeat_at = NULL
+                 WHERE id = ?2
+                   AND status IN ('done', 'failed', 'interrupted')"
+            ),
+            params![to.as_str(), run_id, to.has_ended()],
         )?;
 
         if changes == 0 {
@@ -5390,6 +5396,30 @@ mod tests {
             assert_eq!(run.status, RunStatus::Blocked, "run {id}");
             assert_eq!(run.blocker.as_deref(), Some(NO_BLOCKER_TEXT), "run {id}");
         }
+    }
+
+    #[test]
+    fn reopen_to_an_ended_status_stamps_ended_at() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let done = FinishRun {
+            status: RunStatus::Done,
+            ..FinishRun::default()
+        };
+        let blocked = store.start_run(&start_params("PROJ-1")).unwrap();
+        store.finish_run(blocked, &done).unwrap();
+        store.reopen_run(blocked, RunStatus::Blocked).unwrap();
+        let queued = store.start_run(&start_params("PROJ-2")).unwrap();
+        store.finish_run(queued, &done).unwrap();
+        store.reopen_run(queued, RunStatus::Queued).unwrap();
+
+        let blocked = store.run_by_id(blocked).unwrap().expect("expected a run");
+        assert!(
+            blocked.ended_at.is_some(),
+            "a reopened blocked run has ended"
+        );
+        let queued = store.run_by_id(queued).unwrap().expect("expected a run");
+        assert_eq!(queued.ended_at, None, "a reopened queued run has not ended");
     }
 
     #[test]
