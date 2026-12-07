@@ -1294,6 +1294,7 @@ mod tests {
             kind: kind.to_string(),
             status,
             age_secs: 0,
+            ended_age_secs: None,
             heartbeat_age_secs: None,
             last_event_kind: None,
             last_event_age_secs: None,

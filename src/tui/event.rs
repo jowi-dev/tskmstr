@@ -2360,14 +2360,17 @@ fn load_lane_run_status(deps: &TuiDeps) -> Vec<Msg> {
     // `crate::runs::RunStore::list_runs_filtered`), so the first run seen
     // per ticket here is exactly "the live run if one exists, otherwise the
     // most recent terminal one" -- precisely what `lane_run_indicator` wants.
-    let mut latest_by_ticket: HashMap<String, (crate::runs::RunStatus, bool)> = HashMap::new();
+    let mut latest_by_ticket: HashMap<String, (crate::runs::RunStatus, bool, Option<i64>)> =
+        HashMap::new();
     for run in store
         .list_runs_filtered(Some(&deps.backend_identity.scope()), Some("lane"))
         .unwrap_or_default()
     {
-        latest_by_ticket
-            .entry(run.ticket)
-            .or_insert((run.status, run.awaiting_input));
+        latest_by_ticket.entry(run.ticket).or_insert((
+            run.status,
+            run.awaiting_input,
+            run.ended_age_secs,
+        ));
     }
 
     let mut status = HashMap::new();
@@ -8037,7 +8040,7 @@ mod tests {
     }
 
     #[test]
-    fn load_lane_run_status_blocked_maps_to_waiting() {
+    fn load_lane_run_status_blocked_maps_to_blocked() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::runs::RunStore::open(&dir.path().join("runs.db")).unwrap();
         let run_id = store.start_run(&lane_start_params("PROJ-1")).unwrap();
@@ -8059,7 +8062,7 @@ mod tests {
             [Msg::LaneRunStatusLoaded(status)] => {
                 assert_eq!(
                     status.get("PROJ-1"),
-                    Some(&crate::tui::app::RunIndicator::Waiting)
+                    Some(&crate::tui::app::RunIndicator::Blocked { age_secs: 0 })
                 );
             }
             other => panic!("expected LaneRunStatusLoaded, got {other:?}"),

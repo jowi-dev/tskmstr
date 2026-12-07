@@ -869,6 +869,10 @@ pub struct RunSummary {
     pub status: RunStatus,
     /// Seconds since `started_at`.
     pub age_secs: i64,
+    /// Seconds since `ended_at`, or `None` while the run has not ended. The
+    /// board shows it as how long a blocked run has waited (GitHub issue
+    /// #277).
+    pub ended_age_secs: Option<i64>,
     /// Seconds since the last heartbeat (or `started_at` if none), or
     /// `None` if the run has already ended.
     pub heartbeat_age_secs: Option<i64>,
@@ -2676,7 +2680,8 @@ impl RunStore {
                     FROM run_events e WHERE e.run_id = r.id ORDER BY e.at DESC, e.id DESC LIMIT 1) AS last_event_age_secs,
                 r.scope,
                 r.mem_current_bytes,
-                r.mem_peak_bytes
+                r.mem_peak_bytes,
+                CAST((julianday('now') - julianday(r.ended_at)) * 86400 AS INTEGER) AS ended_age_secs
              FROM runs r
              WHERE (?1 IS NULL OR r.kind = ?1)
                 AND (?2 IS NULL OR r.scope = ?2)
@@ -2700,6 +2705,7 @@ impl RunStore {
                 kind: row.get(3)?,
                 status,
                 age_secs: row.get(5)?,
+                ended_age_secs: row.get(12)?,
                 heartbeat_age_secs: row.get(6)?,
                 last_event_kind,
                 last_event_age_secs: row.get(8)?,
@@ -4779,6 +4785,28 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn list_runs_filtered_reports_ended_age_only_for_ended_runs() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let live = store.start_run(&start_params("GH-1")).unwrap();
+        let ended = store.start_run(&start_params("GH-2")).unwrap();
+        store
+            .finish_run(
+                ended,
+                &FinishRun {
+                    status: RunStatus::Blocked,
+                    ..FinishRun::default()
+                },
+            )
+            .unwrap();
+
+        let runs = store.list_runs_filtered(None, None).unwrap();
+        let age = |id| runs.iter().find(|r| r.id == id).unwrap().ended_age_secs;
+        assert_eq!(age(live), None);
+        assert!(age(ended).is_some_and(|secs| (0..5).contains(&secs)));
     }
 
     #[test]

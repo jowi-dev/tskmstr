@@ -41,7 +41,7 @@ card — the execution counterpart to stream 4's `a` audit action.
   session and a lane run, and two cheap local SQLite queries per 2s beat
   entangling the kinds.
 - **One active lane run per ticket**: if the ticket's lane-run indicator is
-  Starting/Running/Waiting, `w` sets a status message ("lane run already
+  Starting/Running/Waiting/Blocked, `w` sets a status message ("lane run already
   active for KEY") instead of opening the picker. Terminal runs (Done/
   Failed) do not block a relaunch.
 
@@ -54,7 +54,8 @@ ticket's latest `kind = "lane"` run plus the pending-launch set:
 | --- | --- |
 | launch child in flight (no run row yet) | Starting |
 | `Queued` / `Running`, last event not `await` | Running |
-| `Running` + last event `await`, or `Blocked` | Waiting |
+| `Running` + last event `await` | Waiting |
+| `Blocked` | Blocked, labeled with the time since the run ended (`run: blocked 3d2h`, bold magenta; #277) |
 | `Review` / `Done` | Done |
 | `Failed` | Failed |
 
