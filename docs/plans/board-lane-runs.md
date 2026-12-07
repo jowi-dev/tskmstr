@@ -41,9 +41,13 @@ card — the execution counterpart to stream 4's `a` audit action.
   session and a lane run, and two cheap local SQLite queries per 2s beat
   entangling the kinds.
 - **One active lane run per ticket**: if the ticket's lane-run indicator is
-  Starting/Running/Waiting/Blocked, `w` sets a status message ("lane run already
+  Starting/Running/Waiting, `w` sets a status message ("lane run already
   active for KEY") instead of opening the picker. Terminal runs (Done/
   Failed) do not block a relaunch.
+- **A blocked run refuses a relaunch too** (#277): the run has ended, but
+  its escalation needs an answer first. `w` says so and names the command
+  that ends the run ("lane run for KEY is blocked: answer its escalation,
+  then end the run with `tm runs finish RUN_ID --status failed`").
 
 ## Indicator mapping
 

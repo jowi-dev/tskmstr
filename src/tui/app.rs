@@ -3628,9 +3628,12 @@ fn bots_action(mut app: App) -> (App, Vec<Cmd>) {
 ///
 /// A no-op when no ticket is selected. If the ticket already has an active
 /// lane run (pending launch, or [`RunIndicator::Starting`]/`Running`/
-/// `Waiting`/`Blocked` in `lane_run_status`), sets a status message instead of
+/// `Waiting` in `lane_run_status`), sets a status message instead of
 /// launching another one -- terminal indicators (`Done`/`Failed`) don't
-/// block a relaunch. Otherwise: zero configured (repo-compatible) lanes sets
+/// block a relaunch. A [`RunIndicator::Blocked`] run also refuses a
+/// relaunch, so its escalation is answered first. Its message says the run
+/// is blocked, not active, and names `tm runs finish` as the command that
+/// ends it. Otherwise: zero configured (repo-compatible) lanes sets
 /// a status message -- noting how many lanes were hidden for a backend
 /// mismatch (`hidden_lane_count`) when that's why the list is empty, rather
 /// than claiming nothing is configured at all; exactly one lane launches
@@ -3653,15 +3656,20 @@ fn lane_run_action(mut app: App) -> (App, Vec<Cmd>) {
     let key = ticket.key.clone();
     let blocker_keys = ticket.readiness.blocker_labels();
 
+    if matches!(
+        app.lane_run_status.get(&key),
+        Some(RunIndicator::Blocked { .. })
+    ) {
+        app.status_line = format!(
+            "lane run for {key} is blocked: answer its escalation, then end the run \
+             with `tm runs finish RUN_ID --status failed`"
+        );
+        return (app, Vec::new());
+    }
     let active = app.pending_lane_launches.contains(&key)
         || matches!(
             app.lane_run_status.get(&key),
-            Some(
-                RunIndicator::Starting
-                    | RunIndicator::Running
-                    | RunIndicator::Waiting
-                    | RunIndicator::Blocked { .. }
-            )
+            Some(RunIndicator::Starting | RunIndicator::Running | RunIndicator::Waiting)
         );
     if active {
         app.status_line = format!("lane run already active for {key}");
@@ -9966,7 +9974,6 @@ mod tests {
             RunIndicator::Starting,
             RunIndicator::Running,
             RunIndicator::Waiting,
-            RunIndicator::Blocked { age_secs: 60 },
         ] {
             let mut app = board_with(vec![ticket("PROJ-1")], 0)
                 .with_lane_names(vec!["backend".to_string(), "frontend".to_string()]);
@@ -9976,6 +9983,22 @@ mod tests {
             assert!(!app.show_lane_picker);
             assert!(cmds.is_empty());
         }
+    }
+
+    #[test]
+    fn lane_run_action_with_blocked_indicator_names_the_unblock_command() {
+        let mut app = board_with(vec![ticket("PROJ-1")], 0)
+            .with_lane_names(vec!["backend".to_string(), "frontend".to_string()]);
+        app.lane_run_status
+            .insert("PROJ-1".to_string(), RunIndicator::Blocked { age_secs: 60 });
+        let (app, cmds) = update(app, Msg::LaneRunAction);
+        assert_eq!(
+            app.status_line,
+            "lane run for PROJ-1 is blocked: answer its escalation, then end the run \
+             with `tm runs finish RUN_ID --status failed`"
+        );
+        assert!(!app.show_lane_picker);
+        assert!(cmds.is_empty());
     }
 
     #[test]
