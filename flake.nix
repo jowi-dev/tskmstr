@@ -38,7 +38,17 @@
             pkgs.rustfmt
 
             pkgs.gh
+
+            pkgs.sccache
           ];
+
+          # Every tm lane builds in its own worktree with its own target/,
+          # so without a shared cache each lane recompiles the whole
+          # dependency tree. sccache keeps compiled crates in the user's home
+          # directory, and registry crates sit at the same path for every
+          # worktree, so a second worktree gets cache hits for them. The
+          # wrapper is set here only, so `nix build` is unaffected.
+          RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
         };
       }
     );
