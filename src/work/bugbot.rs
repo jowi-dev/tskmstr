@@ -315,10 +315,10 @@ pub fn launch_cleanup(
     let command = deps
         .runner
         .interactive_shell_command(&admitted, &model.model, &prompt);
-    let env = [(
+    let env = deps.model_defaults.launch_env([(
         crate::work::audit::SESSION_RUN_ID_ENV.to_string(),
         run_id.to_string(),
-    )];
+    )]);
 
     if existing_windows.is_empty() {
         deps.tmux.new_session_with_command(
@@ -813,6 +813,7 @@ mod tests {
             model_defaults: crate::work::model::ModelDefaults {
                 work_default: Some("sonnet"),
                 models: &models,
+                agent_env: &crate::work::model::NO_AGENT_ENV,
             },
             admission: crate::work::admission::AdmissionDeps::off(),
         };
@@ -837,6 +838,62 @@ mod tests {
                 .as_deref()
                 .is_some_and(|c| c.starts_with("claude --model 'sonnet' ")),
             "{command:?}"
+        );
+    }
+
+    /// GitHub issue #274: the cleanup session gets `[work.agent_env]`.
+    #[test]
+    fn launch_cleanup_passes_the_configured_agent_env_to_tmux() {
+        let db_dir = tempdir().unwrap();
+        let store = open_store(db_dir.path());
+        let tmux = FakeTmuxOps::new();
+        let home = PathBuf::from("/Users/jowi");
+        let cfg = ReviewWatchConfig {
+            dir: Some("/repo/axiom".to_string()),
+            ..ReviewWatchConfig::default()
+        };
+        let agent_env = std::collections::BTreeMap::from([(
+            "TMPDIR".to_string(),
+            "/shared/tmp/".to_string(),
+        )]);
+        let models = crate::config::ModelsConfig::default();
+        let defaults = crate::work::model::ModelDefaults {
+            work_default: None,
+            models: &models,
+            agent_env: &agent_env,
+        };
+        let deps = CleanupLaunchDeps {
+            store: &store,
+            tmux: &tmux,
+            runner: &ClaudeRunner,
+            model_defaults: defaults,
+            admission: crate::work::admission::AdmissionDeps::off(),
+        };
+        let req = CleanupLaunchRequest {
+            cfg: &cfg,
+            home: &home,
+            xdg_data_home: None,
+            identity: test_identity(),
+            key: "PROJ-9",
+            unattended: false,
+        };
+
+        launch_cleanup(&deps, &req).unwrap();
+
+        let env = tmux.calls().into_iter().find_map(|call| match call {
+            TmuxCall::NewSessionWithCommand { env, .. }
+            | TmuxCall::NewWindowWithCommand { env, .. } => Some(env),
+            _ => None,
+        });
+        let env = env.expect("an agent window was launched");
+        assert_eq!(
+            env.first(),
+            Some(&("TMPDIR".to_string(), "/shared/tmp/".to_string())),
+            "{env:?}"
+        );
+        assert!(
+            env.iter().any(|(k, _)| k == crate::work::audit::SESSION_RUN_ID_ENV),
+            "{env:?}"
         );
     }
 

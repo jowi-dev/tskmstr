@@ -1313,6 +1313,7 @@ fn run_board(
             walkthrough: config.work.walkthrough,
             work_default_model: config.work.default_model.clone(),
             models: config.models.clone(),
+            agent_env: config.work.agent_env.clone(),
             xdg_data_home,
             idle_hibernate_mins: config.work.idle_hibernate_mins,
             kill_pid: tskmstr::runs::pid::kill_pid,

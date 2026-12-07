@@ -303,6 +303,7 @@ mod tests {
                 model_defaults: crate::work::model::ModelDefaults {
                     work_default: None,
                     models: &self.models,
+                    agent_env: &crate::work::model::NO_AGENT_ENV,
                 },
                 retro_cfg: &self.retro_cfg,
                 clock: &self.clock,

@@ -1510,6 +1510,7 @@ pub fn prepare_run_lane(
             crate::work::model::ModelDefaults {
                 work_default: config.default_model.as_deref(),
                 models: deps.models,
+                agent_env: &config.agent_env,
             },
             &[
                 crate::work::model::ModelCandidate {

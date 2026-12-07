@@ -3464,6 +3464,7 @@ mod tests {
                 model_defaults: crate::work::model::ModelDefaults {
                     work_default: self.work_default_model.as_deref(),
                     models: &self.models,
+                    agent_env: &crate::work::model::NO_AGENT_ENV,
                 },
                 status_on_merge: self.status_on_merge.as_deref(),
                 state_dir: &self.state_dir,

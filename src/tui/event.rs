@@ -239,6 +239,9 @@ pub struct TuiDeps {
     pub work_default_model: Option<String>,
     /// The `[agent.<runner>]` models those sessions' model chain ends in.
     pub models: crate::config::ModelsConfig,
+    /// `[work.agent_env]`, which every agent session the board launches
+    /// gets (GitHub issue #274). See [`crate::work::agent_env`].
+    pub agent_env: std::collections::BTreeMap<String, String>,
     /// `$XDG_DATA_HOME`, if set, used (with `home`) to locate the findings
     /// file a launched cleanup session's prompt points at.
     pub xdg_data_home: Option<std::path::PathBuf>,
@@ -2535,6 +2538,7 @@ fn model_defaults(deps: &TuiDeps) -> crate::work::model::ModelDefaults<'_> {
     crate::work::model::ModelDefaults {
         work_default: deps.work_default_model.as_deref(),
         models: &deps.models,
+        agent_env: &deps.agent_env,
     }
 }
 
@@ -3432,6 +3436,7 @@ mod tests {
             walkthrough: crate::config::WalkthroughConfig::default(),
             work_default_model: None,
             models: crate::config::ModelsConfig::default(),
+            agent_env: std::collections::BTreeMap::new(),
             xdg_data_home: None,
             idle_hibernate_mins: 0,
             kill_pid: |_| {},

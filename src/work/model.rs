@@ -17,23 +17,34 @@
 //! always a model, so no launch falls through to the agent CLI's own
 //! default.
 
+use std::collections::BTreeMap;
+
 use crate::agent::AgentRunner;
 use crate::config::{AgentKind, Config, ModelsConfig};
 
 /// The config-wide end of the chain: `[work] default_model` and the
 /// `[agent.<runner>]` models. Every launch surface carries one of these and
 /// adds its own candidates in front.
+///
+/// Because every launch surface already carries it, it also carries the
+/// one other config-wide launch setting: the `[work.agent_env]` variables
+/// each agent process gets (GitHub issue #274; see [`Self::launch_env`]).
 #[derive(Debug, Clone, Copy)]
 pub struct ModelDefaults<'a> {
     /// `[work] default_model`.
     pub work_default: Option<&'a str>,
     /// The `[agent.<runner>]` models.
     pub models: &'a ModelsConfig,
+    /// `[work.agent_env]`, with sentinels not yet resolved.
+    pub agent_env: &'a BTreeMap<String, String>,
 }
 
 /// No configured models, for a launch with no config loaded: the chain
 /// ends straight in the built-in default.
 static NO_MODELS: ModelsConfig = ModelsConfig::UNSET;
+
+/// No configured `[work.agent_env]`, for a launch with no config loaded.
+pub static NO_AGENT_ENV: BTreeMap<String, String> = BTreeMap::new();
 
 impl<'a> ModelDefaults<'a> {
     /// The defaults `config` sets.
@@ -41,6 +52,7 @@ impl<'a> ModelDefaults<'a> {
         ModelDefaults {
             work_default: config.work.default_model.as_deref(),
             models: &config.models,
+            agent_env: &config.work.agent_env,
         }
     }
 
@@ -50,6 +62,7 @@ impl<'a> ModelDefaults<'a> {
         ModelDefaults {
             work_default: None,
             models: &NO_MODELS,
+            agent_env: &NO_AGENT_ENV,
         }
     }
 
@@ -60,6 +73,18 @@ impl<'a> ModelDefaults<'a> {
             Some(config) => ModelDefaults::from_config(config),
             None => ModelDefaults::none(),
         }
+    }
+
+    /// The environment an agent launch passes to its process: the resolved
+    /// `[work.agent_env]` entries, then `own` (the launch's own run-tracking
+    /// variables), which win a clash. See
+    /// [`crate::work::agent_env::with_agent_env`].
+    pub fn launch_env(
+        &self,
+        own: impl IntoIterator<Item = (String, String)>,
+    ) -> Vec<(String, String)> {
+        let agent_env = crate::work::agent_env::resolve(self.agent_env);
+        crate::work::agent_env::with_agent_env(&agent_env, own)
     }
 
     /// [`resolve_model`] with these defaults.
@@ -138,6 +163,7 @@ pub fn resolve_model(
     let ModelDefaults {
         work_default,
         models,
+        agent_env: _,
     } = defaults;
     let kind = kind_of(runner);
     let runner_source = runner_default_source(kind);
@@ -203,10 +229,33 @@ mod tests {
     use crate::agent::opencode::OpencodeRunner;
     use crate::config::RunnerModels;
 
+    #[test]
+    fn launch_env_puts_the_configured_agent_env_before_the_launchs_own() {
+        let agent_env = BTreeMap::from([("TMPDIR".to_string(), "/t/".to_string())]);
+        let defaults = ModelDefaults {
+            agent_env: &agent_env,
+            ..ModelDefaults::none()
+        };
+        assert_eq!(
+            defaults.launch_env([("TSKMSTR_SESSION_RUN_ID".to_string(), "7".to_string())]),
+            vec![
+                ("TMPDIR".to_string(), "/t/".to_string()),
+                ("TSKMSTR_SESSION_RUN_ID".to_string(), "7".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn launch_env_without_config_is_the_launchs_own() {
+        let own = vec![("TSKMSTR_SESSION_RUN_ID".to_string(), "7".to_string())];
+        assert_eq!(ModelDefaults::none().launch_env(own.clone()), own);
+    }
+
     fn md<'a>(models: &'a ModelsConfig, work_default: Option<&'static str>) -> ModelDefaults<'a> {
         ModelDefaults {
             work_default,
             models,
+            agent_env: &NO_AGENT_ENV,
         }
     }
 

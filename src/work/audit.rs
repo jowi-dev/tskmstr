@@ -375,7 +375,7 @@ pub fn launch_audit(
         }],
     );
     let command = runner.interactive_shell_command(&admitted, &model.model, &prompt);
-    let env = [(SESSION_RUN_ID_ENV.to_string(), run_id.to_string())];
+    let env = model_defaults.launch_env([(SESSION_RUN_ID_ENV.to_string(), run_id.to_string())]);
 
     if existing_windows.is_empty() {
         tmux.new_session_with_command(&session_name, &dir_str, &window_name, &env, &command)?;
@@ -1044,6 +1044,7 @@ mod tests {
         let defaults = crate::work::model::ModelDefaults {
             work_default: Some("sonnet"),
             models: &models,
+            agent_env: &crate::work::model::NO_AGENT_ENV,
         };
         for (audit_model, expected) in [(None, "sonnet"), (Some("fable"), "fable")] {
             let db_dir = tempdir().unwrap();
@@ -1077,6 +1078,53 @@ mod tests {
                 ))
             );
         }
+    }
+
+    /// GitHub issue #274: the audit session gets `[work.agent_env]`.
+    #[test]
+    fn launch_audit_passes_the_configured_agent_env_to_tmux() {
+        let db_dir = tempdir().unwrap();
+        let store = open_store(db_dir.path());
+        let tmux = FakeTmuxOps::new();
+        let agent_env = std::collections::BTreeMap::from([(
+            "TMPDIR".to_string(),
+            "/shared/tmp/".to_string(),
+        )]);
+        let models = crate::config::ModelsConfig::default();
+        let defaults = crate::work::model::ModelDefaults {
+            work_default: None,
+            models: &models,
+            agent_env: &agent_env,
+        };
+        launch_audit(
+            &crate::work::admission::AdmissionDeps::off(),
+            &store,
+            &tmux,
+            &no_lanes(),
+            &configured("/repo/axiom"),
+            Path::new("/Users/jowi"),
+            &test_identity(),
+            &ClaudeRunner,
+            defaults,
+            "PROJ-9",
+        )
+        .unwrap();
+
+        let env = tmux.calls().into_iter().find_map(|call| match call {
+            TmuxCall::NewSessionWithCommand { env, .. }
+            | TmuxCall::NewWindowWithCommand { env, .. } => Some(env),
+            _ => None,
+        });
+        let env = env.expect("an agent window was launched");
+        assert_eq!(
+            env.first(),
+            Some(&("TMPDIR".to_string(), "/shared/tmp/".to_string())),
+            "{env:?}"
+        );
+        assert!(
+            env.iter().any(|(k, _)| k == SESSION_RUN_ID_ENV),
+            "{env:?}"
+        );
     }
 
     #[test]
