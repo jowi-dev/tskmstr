@@ -865,8 +865,14 @@ fn review_fix_argv(key: &str) -> Vec<String> {
 /// (GitHub issue #61), one child for every key -- a single ticket or a
 /// board batch (GitHub issue #68). `tm merge` re-resolves the PR itself, so unlike the old
 /// direct-merge `Cmd`, no PR number rides along.
+///
+/// Always passes `--no-parents` (GitHub issue #273): the board's own
+/// confirmation already decided which stacked parents join, by listing
+/// their keys, and the child must never stop to ask on a terminal the
+/// board owns.
 fn merge_argv(keys: &[String]) -> Vec<String> {
-    std::iter::once("merge".to_string())
+    ["merge".to_string(), "--no-parents".to_string()]
+        .into_iter()
         .chain(keys.iter().cloned())
         .collect()
 }
@@ -7254,7 +7260,11 @@ mod tests {
         );
         assert_eq!(
             calls.borrow().clone(),
-            vec![vec!["merge".to_string(), "PROJ-1".to_string()]]
+            vec![vec![
+                "merge".to_string(),
+                "--no-parents".to_string(),
+                "PROJ-1".to_string()
+            ]]
         );
         assert_eq!(launches.len(), 1);
     }
@@ -7279,6 +7289,7 @@ mod tests {
             calls.borrow().clone(),
             vec![vec![
                 "merge".to_string(),
+                "--no-parents".to_string(),
                 "PROJ-1".to_string(),
                 "PROJ-2".to_string()
             ]]
