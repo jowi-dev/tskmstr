@@ -689,6 +689,7 @@ fn run_cmds<B: Backend>(
                 &deps.admission,
                 deps.store.as_ref(),
                 deps.tmux.as_ref(),
+                &deps.agent_env,
                 &session_name,
                 &sessions_dir,
             );
@@ -730,6 +731,7 @@ fn run_cmds<B: Backend>(
                         &deps.admission,
                         deps.store.as_ref(),
                         deps.tmux.as_ref(),
+                        &deps.agent_env,
                         &outcome.session_name,
                         &sessions_dir,
                     );
@@ -986,6 +988,7 @@ fn wake_hibernated(
     admission: &crate::work::admission::OwnedAdmission,
     store: Option<&crate::runs::RunStore>,
     tmux: &dyn TmuxOps,
+    agent_env: &std::collections::BTreeMap<String, String>,
     session_name: &str,
     sessions_dir: &std::path::Path,
 ) -> Result<Option<String>, String> {
@@ -997,6 +1000,7 @@ fn wake_hibernated(
         &admission.deps(),
         store,
         tmux,
+        agent_env,
         session_name,
         sessions_dir,
         &mut warning,
@@ -1024,10 +1028,12 @@ fn wake_and_attach<B: Backend>(
     admission: &crate::work::admission::OwnedAdmission,
     store: Option<&crate::runs::RunStore>,
     tmux: &dyn TmuxOps,
+    agent_env: &std::collections::BTreeMap<String, String>,
     session_name: &str,
     sessions_dir: &std::path::Path,
 ) -> String {
-    let woke = match wake_hibernated(admission, store, tmux, session_name, sessions_dir) {
+    let woke = match wake_hibernated(admission, store, tmux, agent_env, session_name, sessions_dir)
+    {
         Ok(woke) => woke,
         Err(refusal) => return refusal,
     };
@@ -1344,6 +1350,9 @@ pub struct WatchDeps {
     /// Where the build-slot lock files live (see
     /// [`crate::work::build_slots::root_dir`]), probed for slots in use.
     pub build_slot_lock_dir: std::path::PathBuf,
+    /// The invoking repo's `[work.agent_env]`, which a resumed hibernated
+    /// agent gets (GitHub issue #274). Empty without a loaded config.
+    pub agent_env: std::collections::BTreeMap<String, String>,
     /// Keeps each lane's previous CPU reading between header samples. A
     /// `RefCell` because commands run against `&WatchDeps`.
     pub cpu_sampler: std::cell::RefCell<crate::runs::cpu::CpuSampler>,
@@ -1635,6 +1644,7 @@ fn run_watch_cmds<B: Backend>(
                 &deps.admission,
                 Some(&deps.store),
                 deps.tmux.as_ref(),
+                &deps.agent_env,
                 &session_name,
                 &sessions_dir,
             );
@@ -5231,6 +5241,7 @@ mod tests {
             memory: crate::config::MemoryConfig::default(),
             build_slots: None,
             build_slot_lock_dir: std::path::PathBuf::from("/nonexistent/locks"),
+            agent_env: std::collections::BTreeMap::new(),
             cpu_sampler: std::cell::RefCell::new(crate::runs::cpu::CpuSampler::new()),
             home: std::path::PathBuf::new(),
             repo_roots: RepoRootCache::new(Box::new(|_| None)),
@@ -5292,6 +5303,7 @@ mod tests {
             &crate::work::admission::OwnedAdmission::off(),
             Some(&store),
             &tmux,
+            &crate::work::model::NO_AGENT_ENV,
             "tm-proj-proj-1",
             &dir.path().join("sessions"),
         );
@@ -5338,6 +5350,7 @@ mod tests {
             &admission,
             Some(&store),
             &tmux,
+            &crate::work::model::NO_AGENT_ENV,
             "tm-proj-proj-1",
             &dir.path().join("sessions"),
         );
@@ -5366,6 +5379,7 @@ mod tests {
                 &crate::work::admission::OwnedAdmission::off(),
                 None,
                 &tmux,
+                &crate::work::model::NO_AGENT_ENV,
                 "tm-proj-proj-1",
                 std::path::Path::new("/nowhere")
             ),
@@ -5950,6 +5964,7 @@ mod tests {
             },
             build_slots: Some(3),
             build_slot_lock_dir: dir.path().join("locks"),
+            agent_env: std::collections::BTreeMap::new(),
             ..watch_deps(store)
         };
 

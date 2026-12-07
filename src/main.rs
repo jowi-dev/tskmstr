@@ -3316,6 +3316,9 @@ fn watch_deps(
             .unwrap_or_default(),
         build_slots: config.and_then(|cfg| cfg.work.build_slots),
         build_slot_lock_dir: tskmstr::work::build_slots::root_dir(&home).join("locks"),
+        agent_env: config
+            .map(|cfg| cfg.work.agent_env.clone())
+            .unwrap_or_default(),
         cpu_sampler: std::cell::RefCell::new(tskmstr::runs::cpu::CpuSampler::new()),
         home: std::env::var_os("HOME")
             .map(PathBuf::from)

@@ -1008,6 +1008,7 @@ pub fn session(
         admission,
         store,
         ctx.tmux,
+        &ctx.config.agent_env,
         &session_name,
         sessions_dir,
         out,

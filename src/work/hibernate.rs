@@ -256,6 +256,7 @@ pub fn wake_session(
     admission: &crate::work::admission::AdmissionDeps<'_>,
     store: &RunStore,
     tmux: &dyn TmuxOps,
+    agent_env: &std::collections::BTreeMap<String, String>,
     session_name: &str,
     sessions_dir: &Path,
     out: &mut dyn std::io::Write,
@@ -275,6 +276,9 @@ pub fn wake_session(
 
     let windows = tmux.list_windows()?;
     let mut existing = session_window_names(&windows, session_name);
+    // GitHub issue #274: a woken agent gets `[work.agent_env]` like a fresh
+    // launch. It is read from the current config, not the launch record.
+    let agent_env = crate::work::agent_env::resolve(agent_env);
 
     let mut woken = Vec::new();
     for run in hibernated {
@@ -301,7 +305,10 @@ pub fn wake_session(
 
         let window = unique_window_name(&record.window, &existing);
         let command = record.resume.command_line(&admitted, session_id);
-        let env = [(SESSION_RUN_ID_ENV.to_string(), run.id.to_string())];
+        let env = crate::work::agent_env::with_agent_env(
+            &agent_env,
+            [(SESSION_RUN_ID_ENV.to_string(), run.id.to_string())],
+        );
         let created = if existing.is_empty() {
             tmux.new_session_with_command(session_name, &run.worktree, &window, &env, &command)
         } else {
@@ -557,6 +564,44 @@ mod tests {
         id
     }
 
+    /// GitHub issue #274: a woken agent gets `[work.agent_env]` ahead of its
+    /// own run id, like the launch it resumes.
+    #[test]
+    fn wake_passes_the_configured_agent_env_to_the_window() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let id = hibernated_run(&store);
+        let tmux = FakeTmuxOps::new().with_pane_pid(Ok(Some(9191)));
+        let agent_env = std::collections::BTreeMap::from([(
+            "TMPDIR".to_string(),
+            "/shared/tmp/".to_string(),
+        )]);
+
+        wake_session(
+            &crate::work::admission::AdmissionDeps::off(),
+            &store,
+            &tmux,
+            &agent_env,
+            SESSION,
+            &dir.path().join("sessions"),
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        let env = tmux.calls().into_iter().find_map(|call| match call {
+            TmuxCall::NewSessionWithCommand { env, .. }
+            | TmuxCall::NewWindowWithCommand { env, .. } => Some(env),
+            _ => None,
+        });
+        assert_eq!(
+            env,
+            Some(vec![
+                ("TMPDIR".to_string(), "/shared/tmp/".to_string()),
+                (SESSION_RUN_ID_ENV.to_string(), id.to_string()),
+            ])
+        );
+    }
+
     #[test]
     fn wake_reopens_the_window_with_the_resume_command_and_marks_the_run_running() {
         let dir = tempdir().unwrap();
@@ -575,6 +620,7 @@ mod tests {
             &crate::work::admission::AdmissionDeps::off(),
             &store,
             &tmux,
+            &crate::work::model::NO_AGENT_ENV,
             SESSION,
             &sessions,
             &mut Vec::new(),
@@ -622,6 +668,7 @@ mod tests {
             &crate::work::admission::AdmissionDeps::off(),
             &store,
             &tmux,
+            &crate::work::model::NO_AGENT_ENV,
             SESSION,
             &dir.path().join("sessions"),
             &mut Vec::new(),
@@ -652,6 +699,7 @@ mod tests {
             &crate::work::admission::AdmissionDeps::off(),
             &store,
             &tmux,
+            &crate::work::model::NO_AGENT_ENV,
             SESSION,
             &dir.path().join("sessions"),
             &mut Vec::new(),
@@ -674,6 +722,7 @@ mod tests {
             &crate::work::admission::AdmissionDeps::with_budget(1),
             &store,
             &tmux,
+            &crate::work::model::NO_AGENT_ENV,
             SESSION,
             &dir.path().join("sessions"),
             &mut Vec::new(),
