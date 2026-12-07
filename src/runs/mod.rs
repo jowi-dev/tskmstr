@@ -585,7 +585,6 @@ impl RunStatus {
 /// a run still in flight, applied when the run ends.
 pub const REVIEW_FLAG_EVENT: &str = "review_flag";
 
-/// [`RunStatus::has_ended`]'s statuses, as an SQL list for `status IN (...)`.
 /// The `blocker` text the run store records when a run becomes
 /// [`RunStatus::Blocked`] without any (GitHub issue #277). The escalation
 /// itself then lives only where the agent posted it, so this points a human
@@ -593,6 +592,7 @@ pub const REVIEW_FLAG_EVENT: &str = "review_flag";
 pub const NO_BLOCKER_TEXT: &str =
     "no blocker text recorded; see the ticket's latest comment and the run transcript";
 
+/// [`RunStatus::has_ended`]'s statuses, as an SQL list for `status IN (...)`.
 const ENDED_STATUSES_SQL: &str = "('blocked', 'review', 'done', 'failed', 'interrupted')";
 
 /// Refuses an empty `scope` with [`RunStoreError::EmptyScope`]: every row
