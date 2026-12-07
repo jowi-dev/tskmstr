@@ -81,7 +81,7 @@ use crate::work::naming::ticket_session_name;
 use crate::work::prompt::{PromptFileError, read_prompt_file};
 use crate::work::review_watch::{Clock, Sleeper};
 use crate::work::session_gc;
-use crate::work::stack::{self, StackLookup};
+use crate::work::stack::{self, PlanStep, StackChain, StackLookup};
 use crate::work::tmux::{
     TmuxError, TmuxOps, has_live_window, session_window_names, unique_window_name,
 };
@@ -188,6 +188,18 @@ pub enum MergeError {
     /// Writing a status line failed.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// A batch skipped `key` because its stacked parent `parent`, earlier
+    /// in the same batch, did not merge (GitHub issue #273). Merging `key`
+    /// anyway would land it on the parent's branch instead of where the
+    /// operator asked.
+    #[error("skipped: parent {parent} did not merge; rerun `tm merge {key}` once it has")]
+    ParentNotMerged {
+        /// The skipped ticket.
+        key: String,
+        /// Its parent in the batch that did not merge.
+        parent: String,
+    },
 
     /// `key` has no open pull request.
     #[error("no open pull request found for {key}. Run `tm pr create` first.")]
@@ -1486,10 +1498,38 @@ pub fn run_merge_batch(
     let mut report = BatchMergeReport::default();
     let mut set_aside: Vec<(PreparedMerge, PendingConflict)> = Vec::new();
     let mut merged: Vec<PreparedMerge> = Vec::new();
-    let total = keys.len();
 
-    for (i, key) in keys.iter().enumerate() {
+    let requested = match plan_merge(deps, keys) {
+        Ok(requested) => requested,
+        Err(err) => {
+            writeln!(
+                out,
+                "warning: could not look up stacked PRs: {err}; merging in the given order"
+            )?;
+            keys.iter().map(|key| (key.clone(), None)).collect()
+        }
+    };
+    let steps = stack::plan(&requested, false);
+    write_plan(&steps, out)?;
+    let total = steps.len();
+    // Children whose parent is still waiting on the conflict session; each
+    // runs after phase 2, once its parents merged.
+    let mut held: Vec<&PlanStep> = Vec::new();
+    let mut waiting: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+    for (i, step) in steps.iter().enumerate() {
+        let key = &step.key;
         writeln!(out, "=== [{}/{total}] {key} ===", i + 1)?;
+        if let Some(parent) = step.after.iter().find(|parent| waiting.contains(parent.as_str())) {
+            writeln!(out, "{key}: waiting for parent {parent} to merge")?;
+            waiting.insert(key);
+            held.push(step);
+            continue;
+        }
+        if let Some(err) = unmerged_parent(step, &report) {
+            record_failure(&mut report, key, &err, out)?;
+            continue;
+        }
         let mut prepared = match prepare_merge(deps, key, out) {
             Ok(prepared) => prepared,
             Err(err) => {
@@ -1504,6 +1544,7 @@ pub fn run_merge_batch(
                     "{key}: {} stopped on conflicts; set aside for the conflict session",
                     operation(deps.merge_cfg.strategy)
                 )?;
+                waiting.insert(key);
                 set_aside.push((prepared, conflict));
             }
             None => {
@@ -1570,6 +1611,17 @@ pub fn run_merge_batch(
         }
     }
 
+    for step in held {
+        writeln!(out, "=== {} (after its parents) ===", step.key)?;
+        if let Some(err) = unmerged_parent(step, &report) {
+            record_failure(&mut report, &step.key, &err, out)?;
+            continue;
+        }
+        if let Some(prepared) = merge_held_ticket(deps, &step.key, &mut report, out)? {
+            merged.push(prepared);
+        }
+    }
+
     consolidate_batch_memories(deps, &merged, out);
 
     writeln!(
@@ -1597,6 +1649,139 @@ pub fn run_merge_batch(
         writeln!(out, "  failed: {key}: {err}")?;
     }
     Ok(report)
+}
+
+/// The [`MergeError::ParentNotMerged`] for `step` when one of its in-batch
+/// parents ([`PlanStep::after`]) is not in `report.merged`, or `None` when
+/// every parent merged.
+fn unmerged_parent(step: &PlanStep, report: &BatchMergeReport) -> Option<MergeError> {
+    step.after
+        .iter()
+        .find(|parent| !report.merged.contains(parent))
+        .map(|parent| MergeError::ParentNotMerged {
+            key: step.key.clone(),
+            parent: parent.clone(),
+        })
+}
+
+/// Merges one held-back child of a batch (see [`run_merge_batch`]) the way
+/// [`run_merge`] merges a single ticket, with its own conflict session if
+/// its rebase stops. Records the outcome in `report` and returns the
+/// prepared merge when it merged.
+fn merge_held_ticket(
+    deps: &MergeDeps<'_>,
+    key: &str,
+    report: &mut BatchMergeReport,
+    out: &mut dyn Write,
+) -> Result<Option<PreparedMerge>, MergeError> {
+    let mut prepared = match prepare_merge(deps, key, out) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            record_failure(report, key, &err, out)?;
+            return Ok(None);
+        }
+    };
+    if let Some(conflict) = prepared.conflict.take() {
+        match run_conflict_session(deps, &prepared, &conflict, out) {
+            Ok(ConflictOutcome::Resolved) => prepared.needs_push = true,
+            Ok(ConflictOutcome::HandedBack) => {
+                report.handed_back.push(prepared.key);
+                return Ok(None);
+            }
+            Err(err) => {
+                record_failure(report, key, &err, out)?;
+                return Ok(None);
+            }
+        }
+    }
+    let landed = finish_into_report(deps, &prepared, None, report, out)?;
+    Ok(landed.then_some(prepared))
+}
+
+/// Each requested ticket paired with its PR's [`StackChain`] (GitHub issue
+/// #273), for [`stack::plan`]. A ticket whose repo or open PR cannot be
+/// found pairs with `None`; its merge reports that error when its turn
+/// comes. Lists each repo's PRs once.
+///
+/// Errors when listing a repo's PRs fails.
+pub fn plan_merge(
+    deps: &MergeDeps<'_>,
+    keys: &[String],
+) -> Result<Vec<(String, Option<StackChain>)>, MergeError> {
+    type RepoPrs = (
+        PathBuf,
+        Vec<crate::github::pr::PrInfo>,
+        Vec<crate::github::gh_cli::PrSummary>,
+        Vec<String>,
+    );
+    let scope = deps.identity.scope();
+    let accept = |token: &str| deps.jira.is_ticket_key(token);
+    let mut repos: Vec<RepoPrs> = Vec::new();
+    let mut requested = Vec::new();
+    for key in keys {
+        let repo_root = match deps.run_store {
+            Some(store) => {
+                resolve_watch_repo_root(Some(&scope), deps.lanes, store, deps.git, deps.cwd, key)
+                    .ok()
+            }
+            None => deps.git.repo_root(deps.cwd).ok(),
+        };
+        let Some(repo_root) = repo_root else {
+            requested.push((key.clone(), None));
+            continue;
+        };
+        if !repos.iter().any(|(root, ..)| *root == repo_root) {
+            let open = deps.gh.pr_list(&repo_root)?;
+            let all = deps.gh.pr_list_all(&repo_root)?;
+            let terminals = stack::terminal_branches(
+                deps.lanes
+                    .values()
+                    .filter_map(|lane| lane.base_branch.as_deref()),
+                &repo_root,
+            );
+            repos.push((repo_root.clone(), open, all, terminals));
+        }
+        let (_, open, all, terminals) = repos
+            .iter()
+            .find(|(root, ..)| *root == repo_root)
+            .expect("listed above");
+        let lookup = StackLookup {
+            open,
+            all,
+            terminals,
+            accept: &accept,
+        };
+        let chain = find_pr_for_ticket(open, key, &accept).map(|pr| lookup.chain(pr));
+        requested.push((key.clone(), chain));
+    }
+    Ok(requested)
+}
+
+/// Prints `steps` as the numbered merge plan: each ticket's PR and the
+/// branch it will land on, so the operator sees the order and targets
+/// before anything merges (GitHub issue #273).
+pub fn write_plan(steps: &[PlanStep], out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(out, "merge plan:")?;
+    for (i, step) in steps.iter().enumerate() {
+        writeln!(out, "  {}. {}", i + 1, describe_step(step))?;
+    }
+    Ok(())
+}
+
+/// One line of [`write_plan`], without its number: `KEY PR #N -> target`,
+/// plus a note when the base switches or the ticket is an added parent.
+pub fn describe_step(step: &PlanStep) -> String {
+    let (Some(number), Some(target)) = (step.number, step.target.as_deref()) else {
+        return format!("{} (no open PR found)", step.key);
+    };
+    let mut line = format!("{} PR #{number} -> {target}", step.key);
+    if let Some(from) = &step.retarget_from {
+        line.push_str(&format!(" (base switches from {from})"));
+    }
+    if step.added_parent {
+        line.push_str(" (parent)");
+    }
+    line
 }
 
 /// Records `key`'s failure in `report` and says so on `out`.
@@ -5272,6 +5457,73 @@ mod tests {
             assert!(out.contains(&format!("{key} already in Done")), "{out}");
         }
         assert_eq!(opened_windows(&fx), 0, "no conflict session needed");
+    }
+
+    /// [`batch_fixture`] with `PROJ-1`'s PR stacked on `PROJ-2`'s branch.
+    fn stacked_batch_fixture(tickets: &[BatchTicket]) -> Fixture {
+        let mut fx = batch_fixture(tickets);
+        fx.gh = std::mem::replace(&mut fx.gh, FakeGhCli::new()).with_pr_list(Ok(vec![
+            pr_info(11, "proj-1-fix", "proj-2-fix", "PROJ-1"),
+            pr_info(12, "proj-2-fix", "main", "PROJ-2"),
+        ]));
+        fx
+    }
+
+    #[test]
+    fn batch_merges_a_parent_before_its_child_whatever_the_order() {
+        let fx = stacked_batch_fixture(&[BatchTicket::Clean; 2]);
+
+        let (result, out) = run_batch(&fx.deps(), &keys(2));
+
+        let report = result.expect("batch should succeed");
+        assert_eq!(report.merged, vec!["PROJ-2", "PROJ-1"], "{out}");
+        let merged: Vec<u64> = fx.gh.pr_merge_calls().iter().map(|(_, n)| *n).collect();
+        assert_eq!(merged, vec![12, 11]);
+        assert!(out.contains("1. PROJ-2 PR #12 -> main"), "{out}");
+        assert!(out.contains("2. PROJ-1 PR #11 -> main"), "{out}");
+    }
+
+    #[test]
+    fn batch_holds_a_child_back_until_its_conflicted_parent_merges() {
+        let fx = stacked_batch_fixture(&[
+            BatchTicket::Clean,
+            BatchTicket::Conflict { resolves: true },
+        ]);
+
+        let (result, out) = run_batch(&fx.deps(), &keys(2));
+
+        let report = result.expect("batch should succeed");
+        assert!(report.failed.is_empty(), "{:?}\n{out}", report.failed);
+        assert_eq!(report.merged, vec!["PROJ-2", "PROJ-1"], "{out}");
+        let merged: Vec<u64> = fx.gh.pr_merge_calls().iter().map(|(_, n)| *n).collect();
+        assert_eq!(merged, vec![12, 11]);
+        assert!(
+            out.contains("PROJ-1: waiting for parent PROJ-2 to merge"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn batch_skips_a_child_whose_parent_did_not_merge() {
+        let mut fx = stacked_batch_fixture(&[
+            BatchTicket::Clean,
+            BatchTicket::Conflict { resolves: false },
+        ]);
+        fx.clock = FakeClock::advancing(1_000, 300);
+
+        let (result, out) = run_batch(&fx.deps(), &keys(2));
+
+        let report = result.expect("batch should succeed");
+        assert_eq!(report.handed_back, vec!["PROJ-2"], "{out}");
+        assert!(report.merged.is_empty(), "{out}");
+        assert_eq!(report.failed.len(), 1, "{out}");
+        assert_eq!(report.failed[0].0, "PROJ-1");
+        assert!(
+            report.failed[0].1.contains("parent PROJ-2 did not merge"),
+            "{:?}",
+            report.failed
+        );
+        assert!(fx.gh.pr_merge_calls().is_empty());
     }
 
     #[test]
