@@ -10,6 +10,20 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
+        # The default shell leaves out rust-analyzer on purpose. opencode
+        # starts a language server whenever its binary is on PATH, and each
+        # copy costs 1-2 GB of memory, so a dozen agent lanes would start a
+        # dozen of them. Agents run cargo check and cargo test themselves.
+        defaultShell = pkgs.mkShell {
+          buildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.clippy
+            pkgs.rustfmt
+
+            pkgs.gh
+          ];
+        };
       in {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "tskmstr";
@@ -29,16 +43,13 @@
           buildInputs = [ pkgs.sqlite ];
         };
 
-        devShells.default = pkgs.mkShell {
-          buildInputs = [
-            pkgs.cargo
-            pkgs.rustc
-            pkgs.rust-analyzer
-            pkgs.clippy
-            pkgs.rustfmt
+        devShells.default = defaultShell;
 
-            pkgs.gh
-          ];
+        # Opt-in shell for interactive editing: the default shell plus
+        # rust-analyzer. Enter it with `nix develop .#editor`.
+        devShells.editor = pkgs.mkShell {
+          inputsFrom = [ defaultShell ];
+          packages = [ pkgs.rust-analyzer ];
         };
       }
     );
