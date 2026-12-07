@@ -1784,12 +1784,15 @@ pub type ParentPrompt<'a> = dyn FnMut(&[stack::StackPr]) -> bool + 'a;
 ///
 /// When no requested PR has an open parent that tm can merge, returns
 /// `keys` unchanged. Otherwise lists the parents ("Also merge parent PR #N
-/// (KEY)?") and decides by `choice`. [`ParentChoice::Ask`] calls `ask` with
-/// the parents, root first, and adds them when it returns `true`; with no
-/// `ask` (no terminal to ask on) it leaves them out and says how to include
-/// them. Accepted parents come back ahead of their children, root first.
-/// A single resulting key also gets its plan printed here, since
-/// [`run_merge`] prints none; a batch prints its own.
+/// (KEY)?") and decides by `choice`. [`ParentChoice::Ask`] prints the merge
+/// plan for each answer, then calls `ask` with the parents, root first, and
+/// adds them when it returns `true`. The operator so sees the order and
+/// every target branch before answering. With no `ask` (no terminal to ask
+/// on) it leaves the parents out and says how to include them. Accepted
+/// parents come back ahead of their children, root first. The other
+/// choices print the one plan they chose. A single resulting key gets its
+/// plan printed here, since [`run_merge`] prints none; a batch prints its
+/// own.
 ///
 /// Errors when listing the repo's PRs fails.
 pub fn resolve_merge_keys(
@@ -1807,7 +1810,7 @@ pub fn resolve_merge_keys(
     for parent in &parents {
         writeln!(
             out,
-            "Also merge parent PR #{} ({})? Its branch {} is still open.",
+            "Also merge parent PR #{} ({}) from branch {}? It has not merged yet.",
             parent.number,
             parent.key.as_deref().unwrap_or_default(),
             parent.branch
@@ -1817,7 +1820,16 @@ pub fn resolve_merge_keys(
         ParentChoice::With => true,
         ParentChoice::Without => false,
         ParentChoice::Ask => match ask {
-            Some(ask) => ask(&parents),
+            Some(ask) => {
+                let with = stack::plan(&requested, true);
+                let without = stack::plan(&requested, false);
+                write!(out, "if yes, ")?;
+                write_plan(&with, out)?;
+                write!(out, "if no, ")?;
+                write_plan(&without, out)?;
+                let steps = if ask(&parents) { with } else { without };
+                return Ok(steps.into_iter().map(|step| step.key).collect());
+            }
             None => {
                 writeln!(
                     out,
@@ -5645,6 +5657,35 @@ mod tests {
         let (keys, _, out) = choose(&fx, ParentChoice::Ask, Some(false));
         assert_eq!(keys, ["PROJ-3"]);
         assert!(out.contains("1. PROJ-3 PR #13 -> proj-2-fix"), "{out}");
+    }
+
+    #[test]
+    fn the_parent_question_shows_both_plans_before_asking() {
+        let fx = three_level_fixture();
+        // Declining still printed the plan for yes, so both plans were on
+        // screen before the answer.
+        let (_, _, out) = choose(&fx, ParentChoice::Ask, Some(false));
+        let yes = out.find("if yes, merge plan:").expect("yes plan");
+        let no = out.find("if no, merge plan:").expect("no plan");
+        assert!(yes < no, "{out}");
+        assert!(out[yes..no].contains("3. PROJ-3 PR #13 -> main"), "{out}");
+        assert!(
+            out[no..].contains("1. PROJ-3 PR #13 -> proj-2-fix"),
+            "{out}"
+        );
+        assert_eq!(out.matches("merge plan:").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn the_parent_offer_says_the_pr_is_open_not_the_branch() {
+        let fx = three_level_fixture();
+        let (_, _, out) = choose(&fx, ParentChoice::With, None);
+        assert!(
+            out.contains(
+                "Also merge parent PR #12 (PROJ-2) from branch proj-2-fix? It has not merged yet."
+            ),
+            "{out}"
+        );
     }
 
     #[test]

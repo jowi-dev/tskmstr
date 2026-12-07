@@ -3091,10 +3091,10 @@ lands it on a branch nothing reads.
   `origin/HEAD`) and every lane's `base_branch` are never treated as dead,
   even when some merged PR came from them.
 - **Parent still open.** `tm merge` lists each open parent ("Also merge
-  parent PR #N (KEY)?") and asks on the terminal. Yes adds the parents to
-  the merge, root first, so every PR lands on the default branch. No
-  merges the PR into its parent's branch, and the printed plan names that
-  branch. `--with-parents` and `--no-parents` answer without asking.
+  parent PR #N (KEY)?"), prints the merge plan for each answer, and then
+  asks on the terminal. Yes adds the parents to the merge, root first, so
+  every PR lands on the default branch. No merges the PR into its parent's
+  branch, and the "if no" plan names that branch. `--with-parents` and `--no-parents` answer without asking.
   Without a terminal and without either flag, the parents are left out.
   A parent whose PR names no ticket cannot be merged by key, so the offer
   stops below it.
