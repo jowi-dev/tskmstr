@@ -1180,7 +1180,9 @@ pub enum RunsCmd {
         /// Number of turns the run took.
         #[arg(long)]
         num_turns: Option<i64>,
-        /// Escalation text, set when `--status blocked`.
+        /// Escalation text, set when `--status blocked`. A blocked run
+        /// finished without it records a pointer to the ticket's latest
+        /// comment and the run transcript instead.
         #[arg(long)]
         blocker: Option<String>,
         /// URL of the pull request the run opened, if any.

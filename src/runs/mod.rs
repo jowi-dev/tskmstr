@@ -586,6 +586,13 @@ impl RunStatus {
 pub const REVIEW_FLAG_EVENT: &str = "review_flag";
 
 /// [`RunStatus::has_ended`]'s statuses, as an SQL list for `status IN (...)`.
+/// The `blocker` text the run store records when a run becomes
+/// [`RunStatus::Blocked`] without any (GitHub issue #277). The escalation
+/// itself then lives only where the agent posted it, so this points a human
+/// there instead of leaving the column empty.
+pub const NO_BLOCKER_TEXT: &str =
+    "no blocker text recorded; see the ticket's latest comment and the run transcript";
+
 const ENDED_STATUSES_SQL: &str = "('blocked', 'review', 'done', 'failed', 'interrupted')";
 
 /// Refuses an empty `scope` with [`RunStoreError::EmptyScope`]: every row
@@ -743,7 +750,10 @@ pub struct FinishRun {
     pub cost_usd: Option<f64>,
     /// Number of turns the run took.
     pub num_turns: Option<i64>,
-    /// Escalation text, set when `status` is [`RunStatus::Blocked`].
+    /// Escalation text, set when `status` is [`RunStatus::Blocked`]. A
+    /// blocked run finished without it (or with only whitespace) records
+    /// [`NO_BLOCKER_TEXT`] instead, so a blocked row never has an empty
+    /// `blocker` column.
     pub blocker: Option<String>,
     /// URL of the pull request the run opened, if any.
     pub pr_url: Option<String>,
@@ -1993,7 +2003,7 @@ impl RunStore {
         if changes == 0 {
             return Err(RunStoreError::RunNotFound(run_id));
         }
-        Ok(())
+        self.ensure_blocker_text(run_id)
     }
 
     /// Records the outcome of a finished run the way `tm work run`'s
@@ -2084,7 +2094,7 @@ impl RunStore {
         if changes == 0 {
             return Err(RunStoreError::RunNotFound(run_id));
         }
-        Ok(())
+        self.ensure_blocker_text(run_id)
     }
 
     /// Finishes run `run_id` with `outcome`, except that a run that has
@@ -2146,7 +2156,22 @@ impl RunStore {
             )
             .optional()?;
         let status = status.ok_or(RunStoreError::RunNotFound(run_id))?;
+        self.ensure_blocker_text(run_id)?;
         Ok(RunStatus::parse(&status).unwrap_or(RunStatus::Interrupted))
+    }
+
+    /// Records [`NO_BLOCKER_TEXT`] on run `run_id` when it is
+    /// [`RunStatus::Blocked`] and its `blocker` column is empty or only
+    /// whitespace. Every write that can leave a run blocked calls this
+    /// after its own `UPDATE`, so no path ends a run as blocked without
+    /// saying where the escalation went (GitHub issue #277).
+    fn ensure_blocker_text(&self, run_id: i64) -> Result<(), RunStoreError> {
+        self.conn.execute(
+            "UPDATE runs SET blocker = ?1
+              WHERE id = ?2 AND status = 'blocked' AND TRIM(COALESCE(blocker, '')) = ''",
+            params![NO_BLOCKER_TEXT, run_id],
+        )?;
+        Ok(())
     }
 
     /// Flags run `run_id` for a human as [`RunStatus::Review`]: `tm review
@@ -2241,6 +2266,7 @@ impl RunStore {
                 status: existing.status.as_str().to_string(),
             });
         }
+        self.ensure_blocker_text(run_id)?;
 
         Ok(ReopenedRun {
             id: run_id,
@@ -5294,6 +5320,85 @@ mod tests {
         assert_eq!(run.session_id.as_deref(), Some("sess-abc"));
         assert_eq!(run.cost_usd, Some(1.23));
         assert_eq!(run.num_turns, Some(7));
+    }
+
+    #[test]
+    fn every_blocked_finish_without_blocker_text_records_the_pointer() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let blocked = FinishRun {
+            status: RunStatus::Blocked,
+            ..FinishRun::default()
+        };
+        let empty = FinishRun {
+            blocker: Some("  ".to_string()),
+            ..blocked.clone()
+        };
+
+        let plain = store.start_run(&start_params("PROJ-1")).unwrap();
+        store.finish_run(plain, &blocked).unwrap();
+        let blank = store.start_run(&start_params("PROJ-2")).unwrap();
+        store.finish_run(blank, &empty).unwrap();
+        let supervised = store.start_run(&start_params("PROJ-3")).unwrap();
+        store
+            .finish_run_from_supervisor(supervised, &blocked, false)
+            .unwrap();
+        let kept = store.start_run(&start_params("PROJ-4")).unwrap();
+        store.finish_keeping_status(kept, &blocked).unwrap();
+        let reopened = store.start_run(&start_params("PROJ-5")).unwrap();
+        store
+            .finish_run(
+                reopened,
+                &FinishRun {
+                    status: RunStatus::Done,
+                    ..FinishRun::default()
+                },
+            )
+            .unwrap();
+        store.reopen_run(reopened, RunStatus::Blocked).unwrap();
+
+        for id in [plain, blank, supervised, kept, reopened] {
+            let run = store.run_by_id(id).unwrap().expect("expected a run");
+            assert_eq!(run.status, RunStatus::Blocked, "run {id}");
+            assert_eq!(run.blocker.as_deref(), Some(NO_BLOCKER_TEXT), "run {id}");
+        }
+    }
+
+    #[test]
+    fn blocked_finish_keeps_given_blocker_text() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let id = store.start_run(&start_params("PROJ-1")).unwrap();
+        store
+            .finish_run(
+                id,
+                &FinishRun {
+                    status: RunStatus::Blocked,
+                    blocker: Some("premise gone, see comment".to_string()),
+                    ..FinishRun::default()
+                },
+            )
+            .unwrap();
+        let run = store.run_by_id(id).unwrap().expect("expected a run");
+        assert_eq!(run.blocker.as_deref(), Some("premise gone, see comment"));
+    }
+
+    #[test]
+    fn non_blocked_finish_records_no_blocker() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let id = store.start_run(&start_params("PROJ-1")).unwrap();
+        store
+            .finish_run(
+                id,
+                &FinishRun {
+                    status: RunStatus::Failed,
+                    ..FinishRun::default()
+                },
+            )
+            .unwrap();
+        let run = store.run_by_id(id).unwrap().expect("expected a run");
+        assert_eq!(run.blocker, None);
     }
 
     #[test]
