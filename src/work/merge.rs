@@ -1757,6 +1757,73 @@ pub fn plan_merge(
     Ok(requested)
 }
 
+/// Whether `tm merge` also merges a PR's open stacked parents (GitHub
+/// issue #273).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentChoice {
+    /// Ask the operator when there are parents to offer (`tm merge` with
+    /// neither flag).
+    Ask,
+    /// Merge them too, without asking (`--with-parents`).
+    With,
+    /// Leave them out; each PR lands on its parent's branch
+    /// (`--no-parents`, and the headless automerge sweep).
+    Without,
+}
+
+/// The keys `tm merge` should merge for `keys`, after offering each PR's
+/// open stacked parents (GitHub issue #273).
+///
+/// When no requested PR has an open parent that tm can merge, returns
+/// `keys` unchanged. Otherwise lists the parents ("Also merge parent PR #N
+/// (KEY)?") and decides by `choice`. [`ParentChoice::Ask`] calls `ask` with
+/// the parents, root first, and adds them when it returns `true`; with no
+/// `ask` (no terminal to ask on) it leaves them out and says how to include
+/// them. Accepted parents come back ahead of their children, root first.
+/// A single resulting key also gets its plan printed here, since
+/// [`run_merge`] prints none; a batch prints its own.
+///
+/// Errors when listing the repo's PRs fails.
+pub fn resolve_merge_keys(
+    deps: &MergeDeps<'_>,
+    keys: &[String],
+    choice: ParentChoice,
+    ask: Option<&mut dyn FnMut(&[stack::StackPr]) -> bool>,
+    out: &mut dyn Write,
+) -> Result<Vec<String>, MergeError> {
+    let requested = plan_merge(deps, keys)?;
+    let parents = stack::offered_parents(&requested);
+    if parents.is_empty() {
+        return Ok(keys.to_vec());
+    }
+    for parent in &parents {
+        writeln!(
+            out,
+            "Also merge parent PR #{} ({})? Its branch {} is still open.",
+            parent.number,
+            parent.key.as_deref().unwrap_or_default(),
+            parent.branch
+        )?;
+    }
+    let include = match choice {
+        ParentChoice::With => true,
+        ParentChoice::Without => false,
+        ParentChoice::Ask => match ask {
+            Some(ask) => ask(&parents),
+            None => {
+                writeln!(
+                    out,
+                    "not merging parents: no terminal to ask on (pass --with-parents to include them)"
+                )?;
+                false
+            }
+        },
+    };
+    let steps = stack::plan(&requested, include);
+    write_plan(&steps, out)?;
+    Ok(steps.into_iter().map(|step| step.key).collect())
+}
+
 /// Prints `steps` as the numbered merge plan: each ticket's PR and the
 /// branch it will land on, so the operator sees the order and targets
 /// before anything merges (GitHub issue #273).
@@ -5524,6 +5591,88 @@ mod tests {
             report.failed
         );
         assert!(fx.gh.pr_merge_calls().is_empty());
+    }
+
+    fn three_level_fixture() -> Fixture {
+        let mut fx = Fixture::new();
+        fx.gh = fx.gh.with_pr_list(Ok(vec![
+            pr_info(11, "proj-1-fix", "main", "PROJ-1"),
+            pr_info(12, "proj-2-fix", "proj-1-fix", "PROJ-2"),
+            pr_info(13, "proj-3-fix", "proj-2-fix", "PROJ-3"),
+        ]));
+        fx
+    }
+
+    fn choose(
+        fx: &Fixture,
+        choice: ParentChoice,
+        answer: Option<bool>,
+    ) -> (Vec<String>, Vec<Vec<u64>>, String) {
+        let mut asked = Vec::new();
+        let mut ask = |parents: &[stack::StackPr]| {
+            asked.push(parents.iter().map(|pr| pr.number).collect::<Vec<_>>());
+            answer.unwrap_or(false)
+        };
+        let mut out = Vec::new();
+        let keys = resolve_merge_keys(
+            &fx.deps(),
+            &["PROJ-3".to_string()],
+            choice,
+            answer.is_some().then_some(&mut ask as &mut dyn FnMut(&[stack::StackPr]) -> bool),
+            &mut out,
+        )
+        .expect("resolves");
+        (keys, asked, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn accepting_the_parent_offer_merges_the_whole_stack_root_first() {
+        let fx = three_level_fixture();
+        let (keys, asked, out) = choose(&fx, ParentChoice::Ask, Some(true));
+        assert_eq!(keys, ["PROJ-1", "PROJ-2", "PROJ-3"]);
+        assert_eq!(asked, [vec![11, 12]]);
+        assert!(out.contains("Also merge parent PR #11 (PROJ-1)"), "{out}");
+        assert!(out.contains("3. PROJ-3 PR #13 -> main"), "{out}");
+    }
+
+    #[test]
+    fn declining_the_parent_offer_merges_into_the_parent_branch() {
+        let fx = three_level_fixture();
+        let (keys, _, out) = choose(&fx, ParentChoice::Ask, Some(false));
+        assert_eq!(keys, ["PROJ-3"]);
+        assert!(out.contains("1. PROJ-3 PR #13 -> proj-2-fix"), "{out}");
+    }
+
+    #[test]
+    fn with_parents_adds_them_without_asking() {
+        let fx = three_level_fixture();
+        let (keys, asked, _) = choose(&fx, ParentChoice::With, Some(false));
+        assert_eq!(keys, ["PROJ-1", "PROJ-2", "PROJ-3"]);
+        assert!(asked.is_empty());
+    }
+
+    #[test]
+    fn without_a_terminal_the_parents_are_left_out_and_the_output_says_so() {
+        let fx = three_level_fixture();
+        let (keys, _, out) = choose(&fx, ParentChoice::Ask, None);
+        assert_eq!(keys, ["PROJ-3"]);
+        assert!(out.contains("--with-parents"), "{out}");
+    }
+
+    #[test]
+    fn a_pr_with_no_open_parent_is_never_asked_about() {
+        let fx = three_level_fixture();
+        let mut out = Vec::new();
+        let mut ask = |_: &[stack::StackPr]| panic!("should not ask");
+        let keys = resolve_merge_keys(
+            &fx.deps(),
+            &["PROJ-1".to_string()],
+            ParentChoice::Ask,
+            Some(&mut ask),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(keys, ["PROJ-1"]);
     }
 
     #[test]
