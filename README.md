@@ -31,6 +31,21 @@ direnv allow      # or: nix develop
 Either drops you into a shell with `cargo`, `rustc`, `clippy`, `rustfmt`,
 and `gh` on `PATH`.
 
+The default shell does not include `rust-analyzer`. Agent lanes use the
+default shell, and opencode starts a language server whenever its binary is
+on `PATH`. Each copy uses 1-2 GB of memory, so a dozen lanes would start a
+dozen copies. For interactive editing, get `rust-analyzer` from your editor's
+own setup, or enter the opt-in editor shell, which adds it to the default
+shell:
+
+```
+nix develop .#editor
+```
+
+A `rust-analyzer` installed in your user profile (for example
+`~/.nix-profile`) stays on `PATH` inside the default shell, and agents
+launched from that shell will find it.
+
 To onboard a repo in one step, run the interactive wizard from its root:
 
 ```
