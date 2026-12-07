@@ -3549,6 +3549,7 @@ mod tests {
             number,
             head_ref_name: head_ref_name.to_string(),
             head_ref_oid: String::new(),
+            base_ref_name: String::new(),
             lifecycle,
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         }

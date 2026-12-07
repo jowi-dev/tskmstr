@@ -896,6 +896,7 @@ mod tests {
             number,
             head_ref_name: head_ref_name.to_string(),
             head_ref_oid: String::new(),
+            base_ref_name: String::new(),
             lifecycle,
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         }
@@ -1017,6 +1018,7 @@ mod tests {
     ) -> PrSummary {
         PrSummary {
             head_ref_oid: head_ref_oid.to_string(),
+            base_ref_name: String::new(),
             ..pr(number, head_ref_name, lifecycle)
         }
     }
