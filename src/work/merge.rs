@@ -81,6 +81,7 @@ use crate::work::naming::ticket_session_name;
 use crate::work::prompt::{PromptFileError, read_prompt_file};
 use crate::work::review_watch::{Clock, Sleeper};
 use crate::work::session_gc;
+use crate::work::stack::{self, StackLookup};
 use crate::work::tmux::{
     TmuxError, TmuxOps, has_live_window, session_window_names, unique_window_name,
 };
@@ -2004,9 +2005,13 @@ fn prepare_merge(
     )?;
     let number = pr.number;
     let branch = pr.head_ref_name.clone();
-    let base = pr.base_ref_name.clone();
     let title = pr.title.clone();
-    writeln!(out, "found PR #{number} ({branch} -> {base})")?;
+    writeln!(
+        out,
+        "found PR #{number} ({branch} -> {})",
+        pr.base_ref_name
+    )?;
+    let base = land_on_live_base(deps, &repo_root, &prs, pr, out)?;
     ensure_base_not_red(deps, &repo_root, &base, out)?;
 
     let checkout_dir = resolve_checkout_dir(
@@ -2108,6 +2113,70 @@ fn prepare_merge(
         needs_force,
         conflict,
     })
+}
+
+/// The branch `pr` should merge into, after moving it off a dead parent
+/// branch (GitHub issue #273).
+///
+/// A stacked PR's base is its parent PR's head branch. Once the parent has
+/// merged, that branch is dead: GitHub keeps the child's base on it while
+/// the branch exists, and merging the child there never reaches the default
+/// branch. When `pr`'s base belongs to a merged PR, this switches `pr`'s
+/// base on GitHub to where that parent landed
+/// ([`StackLookup::effective_base`]) and returns the new base. It never
+/// asks: there is no reason to merge into a dead branch. When the base
+/// belongs to an open parent PR, it says so and keeps the base; the
+/// operator chose that (see `tm merge --with-parents`).
+///
+/// Errors when the PR lists or the base switch fail, rather than risk
+/// merging into a dead branch.
+fn land_on_live_base(
+    deps: &MergeDeps<'_>,
+    repo_root: &Path,
+    open: &[crate::github::pr::PrInfo],
+    pr: &crate::github::pr::PrInfo,
+    out: &mut dyn Write,
+) -> Result<String, MergeError> {
+    let base = pr.base_ref_name.clone();
+    let all = deps.gh.pr_list_all(repo_root)?;
+    let terminals = stack::terminal_branches(
+        deps.lanes
+            .values()
+            .filter_map(|lane| lane.base_branch.as_deref()),
+        repo_root,
+    );
+    let accept = |token: &str| deps.jira.is_ticket_key(token);
+    let lookup = StackLookup {
+        open,
+        all: &all,
+        terminals: &terminals,
+        accept: &accept,
+    };
+    let target = lookup.effective_base(&base);
+    if target != base {
+        let parent = lookup
+            .merged_owner(&base)
+            .map(|owner| format!("merged PR #{}", owner.number))
+            .unwrap_or_else(|| "a merged PR".to_string());
+        writeln!(
+            out,
+            "{base} belongs to {parent}; switching PR #{}'s base to {target}",
+            pr.number
+        )?;
+        deps.gh.pr_edit_base(repo_root, pr.number, &target)?;
+        return Ok(target);
+    }
+    if let Some(parent) = open
+        .iter()
+        .find(|open_pr| open_pr.head_ref_name == base && open_pr.number != pr.number)
+    {
+        writeln!(
+            out,
+            "PR #{} merges into open parent PR #{}'s branch {base}, not the default branch",
+            pr.number, parent.number
+        )?;
+    }
+    Ok(base)
 }
 
 /// The message of a [`MergeStrategy::Squash`] commit: the PR's title, or
@@ -2902,7 +2971,7 @@ fn cleanup_ticket_session(
 mod tests {
     use super::*;
     use crate::agent::claude::ClaudeRunner;
-    use crate::github::gh_cli::{CheckResult, CommitChecks, FakeGhCli};
+    use crate::github::gh_cli::{CheckResult, CommitChecks, FakeGhCli, PrSummary};
     use crate::github::pr::PrInfo;
     use crate::jira::fake::FakeJiraClient;
     use crate::runs::{RunStore, StartRun};
@@ -3494,6 +3563,95 @@ mod tests {
             ]
         );
         assert_eq!(fx.gh.pr_merge_calls(), vec![(PathBuf::from("/repo"), 7)]);
+    }
+
+    // --- stacked PR on a merged parent (GitHub issue #273) ---
+
+    fn merged_summary(number: u64, branch: &str, base: &str) -> PrSummary {
+        PrSummary {
+            number,
+            head_ref_name: branch.to_string(),
+            head_ref_oid: String::new(),
+            base_ref_name: base.to_string(),
+            lifecycle: crate::github::gh_cli::PrLifecycle::Merged,
+            updated_at: "2026-11-19T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_pr_on_a_merged_parents_branch_is_switched_to_where_the_parent_landed() {
+        let mut fx = Fixture::new();
+        fx.register_checkout("proj-1-fix");
+        fx.gh = fx
+            .gh
+            .with_pr_list(Ok(vec![pr_info(7, "proj-1-fix", "proj-0-fix", "PROJ-1")]))
+            .with_pr_list_all(Ok(vec![merged_summary(6, "proj-0-fix", "main")]));
+        fx.git = fx
+            .git
+            .with_current_branch(Ok("main".to_string()))
+            .with_rev_parse_result("proj-1-fix", Ok("aaa".to_string()))
+            .with_rev_parse_result("origin/proj-1-fix", Ok("aaa".to_string()))
+            .with_is_ancestor_result(Ok(false))
+            .with_rebase_onto_result(Ok(RebaseOutcome::Completed))
+            .with_branch_exists_local(Ok(false));
+
+        let (result, out) = run(&fx.deps(), "PROJ-1");
+
+        assert!(matches!(result, Ok(MergeFlowOutcome::Merged)), "{out}");
+        assert_eq!(
+            fx.gh.pr_edit_base_calls(),
+            vec![(PathBuf::from("/repo"), 7, "main".to_string())]
+        );
+        assert!(
+            fx.git
+                .rebase_onto_calls()
+                .iter()
+                .all(|(_, onto)| onto == "origin/main"),
+            "{:?}",
+            fx.git.rebase_onto_calls()
+        );
+        assert!(
+            out.contains("proj-0-fix belongs to merged PR #6; switching PR #7's base to main"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_pr_on_an_open_parents_branch_keeps_its_base() {
+        let mut fx = Fixture::new();
+        fx.gh = fx.gh.with_pr_list(Ok(vec![
+            pr_info(6, "proj-0-fix", "main", "PROJ-0"),
+            pr_info(7, "proj-1-fix", "proj-0-fix", "PROJ-1"),
+        ]));
+        fx.git = fx.git.with_is_ancestor_result(Ok(true));
+
+        let (result, out) = run(&fx.deps(), "PROJ-1");
+
+        assert!(matches!(result, Ok(MergeFlowOutcome::Merged)), "{out}");
+        assert!(fx.gh.pr_edit_base_calls().is_empty());
+        assert!(
+            out.contains("PR #7 merges into open parent PR #6's branch proj-0-fix"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_failed_base_switch_stops_the_merge() {
+        let mut fx = Fixture::new();
+        fx.gh = fx
+            .gh
+            .with_pr_list(Ok(vec![pr_info(7, "proj-1-fix", "proj-0-fix", "PROJ-1")]))
+            .with_pr_list_all(Ok(vec![merged_summary(6, "proj-0-fix", "main")]))
+            .with_pr_edit_base_result(Err(GhError::Command {
+                command: "gh pr edit".to_string(),
+                exit_code: Some(1),
+                stderr: "boom".to_string(),
+            }));
+
+        let (result, out) = run(&fx.deps(), "PROJ-1");
+
+        assert!(result.is_err(), "{out}");
+        assert!(fx.gh.pr_merge_calls().is_empty());
     }
 
     // --- conflict: current session ---

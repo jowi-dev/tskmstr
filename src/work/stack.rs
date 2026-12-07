@@ -103,21 +103,26 @@ impl StackLookup<'_> {
             {
                 break;
             }
-            let merged_parent = self
-                .all
-                .iter()
-                .filter(|pr| {
-                    pr.lifecycle == PrLifecycle::Merged
-                        && pr.head_ref_name == current
-                        && !pr.base_ref_name.is_empty()
-                })
-                .max_by(|a, b| a.updated_at.cmp(&b.updated_at));
-            match merged_parent {
+            match self.merged_owner(&current) {
                 Some(parent) => current = parent.base_ref_name.clone(),
                 None => break,
             }
         }
         current
+    }
+
+    /// The merged PR whose head branch is `branch`, the most recently
+    /// updated one when there are several, or `None` when no merged PR
+    /// came from it. Only PRs whose base GitHub reported count.
+    pub fn merged_owner(&self, branch: &str) -> Option<&PrSummary> {
+        self.all
+            .iter()
+            .filter(|pr| {
+                pr.lifecycle == PrLifecycle::Merged
+                    && pr.head_ref_name == branch
+                    && !pr.base_ref_name.is_empty()
+            })
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
     }
 
     /// `pr` and its open parent PRs. A parent is the open PR whose head
