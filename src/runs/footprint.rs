@@ -90,6 +90,14 @@ pub fn format_bytes(bytes: u64) -> String {
 /// listing and measuring are skipped. A child that outlives its parent is
 /// reparented to `launchd` (or `init` or a subreaper on Linux) and drops
 /// out of the tree.
+///
+/// Compiles that go through sccache are not counted. The dev shell sets
+/// `RUSTC_WRAPPER` to sccache (GitHub issue #275), and sccache runs those
+/// `rustc`s under one shared server process that is daemonized, so it is
+/// outside every lane's tree. Recorded peaks therefore leave out the
+/// dependency compiles of those lanes, and `memory_budget_gb` admission
+/// underestimates them. The kernel memory-pressure gate still sees that
+/// memory.
 pub fn tree_footprint(root: u32) -> Option<u64> {
     imp::tree_footprint(root)
 }
