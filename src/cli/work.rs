@@ -1809,6 +1809,7 @@ mod tests {
             manual: crate::config::ManualConfig::default(),
             memory: crate::config::MemoryConfig::default(),
             copy_dirs: Vec::new(),
+            agent_env: BTreeMap::new(),
         }
     }
 

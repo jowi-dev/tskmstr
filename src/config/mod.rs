@@ -615,6 +615,14 @@ pub struct RawWorkConfig {
     /// empty provisions worktrees exactly as before. See
     /// [`crate::work::copy_dirs`].
     pub copy_dirs: Option<Vec<String>>,
+    /// Environment variables set on every agent process tm launches
+    /// (GitHub issue #274), as a `[work.agent_env]` table, e.g.
+    /// `TMPDIR = "@system-tmp"`. The `@system-tmp` value resolves to the
+    /// user's system temp directory at launch time. Repo entries override
+    /// global entries key by key. Keys starting with `TSKMSTR_` and any
+    /// other `@` value are rejected. Unset leaves the agent environment as
+    /// tm's own. See [`crate::work::agent_env`].
+    pub agent_env: Option<BTreeMap<String, String>>,
 }
 
 /// Raw, partially-specified `[work.audit]` subsection as parsed directly from
@@ -1498,6 +1506,10 @@ pub struct WorkConfig {
     /// See [`RawWorkConfig::copy_dirs`]. Empty when unset in both global
     /// and repo config.
     pub copy_dirs: Vec<String>,
+    /// See [`RawWorkConfig::agent_env`]: the merged, validated entries,
+    /// with sentinels not yet resolved. Empty when unset in both global and
+    /// repo config.
+    pub agent_env: BTreeMap<String, String>,
 }
 
 /// Validated memory-admission settings from [`RawWorkConfig::memory_budget_gb`],
@@ -2081,6 +2093,16 @@ pub enum ConfigError {
     InvalidCopyDir {
         /// The offending path.
         value: String,
+    },
+
+    /// A `[work.agent_env]` entry had a key no environment can hold, a key
+    /// tm reserves, or an unknown `@` sentinel value.
+    #[error("invalid [work.agent_env] entry `{key}`: {reason}")]
+    InvalidAgentEnv {
+        /// The offending key.
+        key: String,
+        /// Why it was rejected.
+        reason: crate::work::agent_env::InvalidEntry,
     },
 
     /// `[work] memory_budget_gb` or `lane_memory_estimate_gb` was not a
@@ -3033,6 +3055,16 @@ fn merge_work(
     {
         return Err(ConfigError::InvalidCopyDir { value: bad.clone() });
     }
+    let mut agent_env = global.agent_env.unwrap_or_default();
+    agent_env.extend(repo.agent_env.unwrap_or_default());
+    for (key, value) in &agent_env {
+        crate::work::agent_env::validate(key, value).map_err(|reason| {
+            ConfigError::InvalidAgentEnv {
+                key: key.clone(),
+                reason,
+            }
+        })?;
+    }
     let worktree_root = repo.worktree_root.or(global.worktree_root);
     let default_model = repo.default_model.or(global.default_model);
     let default_max_turns = repo.default_max_turns.or(global.default_max_turns);
@@ -3136,6 +3168,7 @@ fn merge_work(
         manual,
         memory,
         copy_dirs,
+        agent_env,
     })
 }
 
@@ -6155,6 +6188,7 @@ mod tests {
             lane_memory_estimate_gb: None,
             admission_wait_mins: None,
             copy_dirs: None,
+            agent_env: None,
         };
         let repo = RawWorkConfig {
             build_slots: None,
@@ -6180,6 +6214,7 @@ mod tests {
             lane_memory_estimate_gb: None,
             admission_wait_mins: None,
             copy_dirs: None,
+            agent_env: None,
         };
         let cfg = merge_work(Some(global), Some(repo), None).expect("should merge");
         // Overridden field wins.
@@ -7686,6 +7721,64 @@ mod tests {
         };
         let cfg = merge_work(Some(global), Some(repo), None).expect("should merge");
         assert!(cfg.copy_dirs.is_empty());
+    }
+
+    #[test]
+    fn agent_env_is_empty_by_default() {
+        let cfg = load_global_work("").expect("should load");
+        assert!(cfg.work.agent_env.is_empty());
+    }
+
+    #[test]
+    fn agent_env_parses_a_table_of_variables() {
+        let cfg = load_global_work(
+            "[work.agent_env]\nTMPDIR = \"@system-tmp\"\nFOO = \"bar\"",
+        )
+        .expect("should load");
+        assert_eq!(
+            cfg.work.agent_env,
+            BTreeMap::from([
+                ("FOO".to_string(), "bar".to_string()),
+                ("TMPDIR".to_string(), "@system-tmp".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn agent_env_rejects_a_reserved_key_or_an_unknown_sentinel() {
+        for entry in ["TSKMSTR_RUN_ID = \"1\"", "TMPDIR = \"@system-temp\""] {
+            let err = load_global_work(&format!("[work.agent_env]\n{entry}")).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidAgentEnv { .. }),
+                "{entry}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_agent_env_overrides_global_entries_key_by_key() {
+        let global = RawWorkConfig {
+            agent_env: Some(BTreeMap::from([
+                ("TMPDIR".to_string(), "/global".to_string()),
+                ("FOO".to_string(), "global".to_string()),
+            ])),
+            ..Default::default()
+        };
+        let repo = RawWorkConfig {
+            agent_env: Some(BTreeMap::from([(
+                "TMPDIR".to_string(),
+                "/repo".to_string(),
+            )])),
+            ..Default::default()
+        };
+        let cfg = merge_work(Some(global), Some(repo), None).expect("should merge");
+        assert_eq!(
+            cfg.agent_env,
+            BTreeMap::from([
+                ("FOO".to_string(), "global".to_string()),
+                ("TMPDIR".to_string(), "/repo".to_string()),
+            ])
+        );
     }
 
     #[test]
