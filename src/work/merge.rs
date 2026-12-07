@@ -1495,10 +1495,6 @@ pub fn run_merge_batch(
     keys: &[String],
     out: &mut dyn Write,
 ) -> Result<BatchMergeReport, MergeError> {
-    let mut report = BatchMergeReport::default();
-    let mut set_aside: Vec<(PreparedMerge, PendingConflict)> = Vec::new();
-    let mut merged: Vec<PreparedMerge> = Vec::new();
-
     let requested = match plan_merge(deps, keys) {
         Ok(requested) => requested,
         Err(err) => {
@@ -1511,6 +1507,23 @@ pub fn run_merge_batch(
     };
     let steps = stack::plan(&requested, false);
     write_plan(&steps, out)?;
+    run_planned_merge_batch(deps, &steps, out)
+}
+
+/// Runs [`run_merge_batch`] over a plan the caller already built and
+/// printed, such as the one [`resolve_merge_plan`] returns. It merges the
+/// steps in order and neither prints the plan nor lists PRs to rebuild it.
+///
+/// Returns `Err` only when writing to `out` fails between tickets;
+/// per-ticket failures land in the report instead.
+pub fn run_planned_merge_batch(
+    deps: &MergeDeps<'_>,
+    steps: &[PlanStep],
+    out: &mut dyn Write,
+) -> Result<BatchMergeReport, MergeError> {
+    let mut report = BatchMergeReport::default();
+    let mut set_aside: Vec<(PreparedMerge, PendingConflict)> = Vec::new();
+    let mut merged: Vec<PreparedMerge> = Vec::new();
     let total = steps.len();
     // Children whose parent is still waiting on the conflict session; each
     // runs after phase 2, once its parents merged.
@@ -1776,36 +1789,43 @@ pub enum ParentChoice {
 }
 
 /// Asks the operator whether to merge the listed open parent PRs too; see
-/// [`resolve_merge_keys`].
+/// [`resolve_merge_plan`].
 pub type ParentPrompt<'a> = dyn FnMut(&[stack::StackPr]) -> bool + 'a;
 
-/// The keys `tm merge` should merge for `keys`, after offering each PR's
-/// open stacked parents (GitHub issue #273).
+/// The merge plan `tm merge` should run for `keys`, after offering each
+/// PR's open stacked parents (GitHub issue #273).
 ///
-/// When no requested PR has an open parent that tm can merge, returns
-/// `keys` unchanged. Otherwise lists the parents ("Also merge parent PR #N
-/// (KEY)?") and decides by `choice`. [`ParentChoice::Ask`] prints the merge
-/// plan for each answer, then calls `ask` with the parents, root first, and
-/// adds them when it returns `true`. The operator so sees the order and
-/// every target branch before answering. With no `ask` (no terminal to ask
-/// on) it leaves the parents out and says how to include them. Accepted
-/// parents come back ahead of their children, root first. The other
-/// choices print the one plan they chose. A single resulting key gets its
-/// plan printed here, since [`run_merge`] prints none; a batch prints its
-/// own.
+/// When no requested PR has an open parent that tm can merge, returns the
+/// plan for `keys` alone. Otherwise lists the parents ("Also merge parent
+/// PR #N (KEY)?") and decides by `choice`. [`ParentChoice::Ask`] prints the
+/// merge plan for each answer, so the operator sees the order and every
+/// target branch before answering. It then calls `ask` with the parents,
+/// root first, and adds them when it returns `true`. With no `ask` (no
+/// terminal to ask on) it leaves the parents out and says how to include
+/// them. Accepted parents come back ahead of their children, root first.
+/// The other choices print the one plan they chose.
+///
+/// Every plan with two or more steps is printed here, so the caller runs
+/// it with [`run_planned_merge_batch`], which prints no second copy and
+/// lists no PRs again. A one-step plan without parents prints nothing;
+/// [`run_merge`] handles it.
 ///
 /// Errors when listing the repo's PRs fails.
-pub fn resolve_merge_keys(
+pub fn resolve_merge_plan(
     deps: &MergeDeps<'_>,
     keys: &[String],
     choice: ParentChoice,
     ask: Option<&mut ParentPrompt<'_>>,
     out: &mut dyn Write,
-) -> Result<Vec<String>, MergeError> {
+) -> Result<Vec<PlanStep>, MergeError> {
     let requested = plan_merge(deps, keys)?;
     let parents = stack::offered_parents(&requested);
     if parents.is_empty() {
-        return Ok(keys.to_vec());
+        let steps = stack::plan(&requested, false);
+        if steps.len() > 1 {
+            write_plan(&steps, out)?;
+        }
+        return Ok(steps);
     }
     for parent in &parents {
         writeln!(
@@ -1827,8 +1847,7 @@ pub fn resolve_merge_keys(
                 write_plan(&with, out)?;
                 write!(out, "if no, ")?;
                 write_plan(&without, out)?;
-                let steps = if ask(&parents) { with } else { without };
-                return Ok(steps.into_iter().map(|step| step.key).collect());
+                return Ok(if ask(&parents) { with } else { without });
             }
             None => {
                 writeln!(
@@ -1841,7 +1860,7 @@ pub fn resolve_merge_keys(
     };
     let steps = stack::plan(&requested, include);
     write_plan(&steps, out)?;
-    Ok(steps.into_iter().map(|step| step.key).collect())
+    Ok(steps)
 }
 
 /// Prints `steps` as the numbered merge plan: each ticket's PR and the
@@ -5628,7 +5647,7 @@ mod tests {
             answer.unwrap_or(false)
         };
         let mut out = Vec::new();
-        let keys = resolve_merge_keys(
+        let keys = resolve_merge_plan(
             &fx.deps(),
             &["PROJ-3".to_string()],
             choice,
@@ -5637,7 +5656,10 @@ mod tests {
                 .then_some(&mut ask as &mut ParentPrompt<'_>),
             &mut out,
         )
-        .expect("resolves");
+        .expect("resolves")
+        .into_iter()
+        .map(|step| step.key)
+        .collect();
         (keys, asked, String::from_utf8(out).unwrap())
     }
 
@@ -5709,7 +5731,7 @@ mod tests {
         let fx = three_level_fixture();
         let mut out = Vec::new();
         let mut ask = |_: &[stack::StackPr]| panic!("should not ask");
-        let keys = resolve_merge_keys(
+        let keys = resolve_merge_plan(
             &fx.deps(),
             &["PROJ-1".to_string()],
             ParentChoice::Ask,
@@ -5717,7 +5739,31 @@ mod tests {
             &mut out,
         )
         .unwrap();
+        let keys: Vec<String> = keys.into_iter().map(|step| step.key).collect();
         assert_eq!(keys, ["PROJ-1"]);
+    }
+
+    #[test]
+    fn a_resolved_batch_reuses_its_plan_instead_of_planning_again() {
+        let alone = batch_fixture(&[BatchTicket::Clean; 2]);
+        let (result, _) = run_batch(&alone.deps(), &keys(2));
+        result.expect("batch should succeed");
+
+        let fx = batch_fixture(&[BatchTicket::Clean; 2]);
+        let mut out = Vec::new();
+        let steps = resolve_merge_plan(&fx.deps(), &keys(2), ParentChoice::Ask, None, &mut out)
+            .expect("resolves");
+        let report = run_planned_merge_batch(&fx.deps(), &steps, &mut out).expect("batch runs");
+        let out = String::from_utf8(out).unwrap();
+
+        assert_eq!(report.merged, keys(2));
+        assert_eq!(out.matches("merge plan:").count(), 1, "{out}");
+        // Resolving plus merging lists PRs as often as the batch alone.
+        assert_eq!(fx.gh.pr_list_calls().len(), alone.gh.pr_list_calls().len());
+        assert_eq!(
+            fx.gh.pr_list_all_calls().len(),
+            alone.gh.pr_list_all_calls().len()
+        );
     }
 
     #[test]
