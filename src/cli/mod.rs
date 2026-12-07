@@ -306,16 +306,18 @@ pub enum Command {
     /// runs and PRs actually did, across every project the run store has
     /// lane runs for (plus the current repo): finished work still in To Do, merged
     /// PRs whose ticket isn't done, running lanes on a To Do ticket, and
-    /// in-progress tickets with no live run or open PR (stalled). Read-only
+    /// in-progress tickets with no live run or open PR (stalled, or blocked
+    /// when the latest lane run escalated to a human). Read-only
     /// unless `--fix` is given; pass ticket keys to fix only the findings
     /// you agree with. See `docs/plans/gh-80-status-drift.md`.
     Drift {
         /// Apply each finding's suggested `status_on_*` transition. Stalled
-        /// tickets are never moved.
+        /// and blocked tickets are never moved.
         #[arg(long)]
         fix: bool,
         /// Hours since an in-progress ticket's latest lane run started,
-        /// with no live run or open PR, before it counts as stalled.
+        /// with no live run or open PR, before it counts as stalled (or
+        /// blocked, when that run escalated).
         #[arg(long, default_value_t = drift::DEFAULT_STALL_HOURS)]
         stall_hours: i64,
         /// Only list (and, with `--fix`, only move) these ticket keys
