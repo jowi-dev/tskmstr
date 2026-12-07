@@ -1680,6 +1680,21 @@ pub fn prepare_run_lane(
         }
     }
 
+    // GitHub issue #274: the configured `[work.agent_env]` goes in front of
+    // every attempt's own variables, which win a clash. Both the headless
+    // spawn and the tmux-hosted window apply `env_set`.
+    let agent_env = crate::work::agent_env::resolve(&config.agent_env);
+    if !agent_env.is_empty() {
+        let apply = |invocation: &mut AgentInvocation| {
+            let own = std::mem::take(&mut invocation.env_set);
+            invocation.env_set = crate::work::agent_env::with_agent_env(&agent_env, own);
+        };
+        apply(&mut invocation);
+        for fallback in &mut fallbacks {
+            apply(&mut fallback.invocation);
+        }
+    }
+
     std::fs::create_dir_all(&paths.state_dir)?;
     let out_json_path = paths.state_dir.join(format!("{wt_name}-{timestamp}.json"));
 
@@ -5822,13 +5837,21 @@ mod tests {
     /// build_slots` set to `slots`, returning the prepared run and the home
     /// directory the build-slot shim would be deployed under.
     fn prepare_with_build_slots(slots: Option<u32>) -> (TempDir, PathBuf, PreparedRun) {
+        prepare_with_work_config(|config| config.build_slots = slots)
+    }
+
+    /// `prepare_run_lane` for a headless `mylane` run on `PROJ-1`, after
+    /// `adjust` edits the lane's `[work]` config.
+    fn prepare_with_work_config(
+        adjust: impl FnOnce(&mut WorkConfig),
+    ) -> (TempDir, PathBuf, PreparedRun) {
         let (tmp, home, repo_root, worktree_root, _prompt_path) = setup();
         let mut config = config_with_lane(
             "mylane",
             lane_config(&repo_root.to_string_lossy()),
             &worktree_root,
         );
-        config.build_slots = slots;
+        adjust(&mut config);
 
         let git = FakeGitOps::new();
         let gh = FakeGhCli::new();
@@ -5899,6 +5922,39 @@ mod tests {
         assert_eq!(get(crate::work::build_slots::SLOTS_ENV), "3");
         // The run id the agent adapter set is still there.
         assert_eq!(get("TSKMSTR_RUN_ID"), prepared.run_id.to_string());
+    }
+
+    #[test]
+    fn prepare_run_lane_puts_the_configured_agent_env_first() {
+        let (_tmp, _home, prepared) = prepare_with_work_config(|config| {
+            config.build_slots = Some(2);
+            config.agent_env = BTreeMap::from([
+                ("TMPDIR".to_string(), "/shared/tmp/".to_string()),
+                ("PATH".to_string(), "/configured".to_string()),
+            ]);
+        });
+
+        let env = &prepared.invocation.env_set;
+        assert_eq!(
+            env.first(),
+            Some(&("TMPDIR".to_string(), "/shared/tmp/".to_string()))
+        );
+        let paths: Vec<_> = env.iter().filter(|(k, _)| k == "PATH").collect();
+        assert_eq!(paths.len(), 1, "one PATH in {env:?}");
+        assert_ne!(paths[0].1, "/configured", "the build-slot PATH wins");
+        assert!(env.iter().any(|(k, _)| k == "TSKMSTR_RUN_ID"));
+    }
+
+    #[test]
+    fn prepare_run_lane_without_agent_env_leaves_tmpdir_unset() {
+        let (_tmp, _home, prepared) = prepare_with_work_config(|_| {});
+        assert!(
+            !prepared
+                .invocation
+                .env_set
+                .iter()
+                .any(|(k, _)| k == "TMPDIR")
+        );
     }
 
     /// `prepare_run_lane` for a headless `mylane` run whose lane names
