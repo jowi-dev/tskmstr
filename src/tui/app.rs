@@ -699,6 +699,33 @@ pub struct MergeConfirm {
     /// The configured `status_on_merge` target the ticket will advisorily
     /// move to after the merge, or `None` for "merge only".
     pub target_status: Option<String>,
+    /// The PR's stack (GitHub issue #273): its open parent PRs and the
+    /// branch it would land on. `None` when the lookup could not tell.
+    /// With mergeable parents, `y` merges them first and `o` merges only
+    /// this PR, into its parent's branch.
+    pub chain: Option<crate::work::stack::StackChain>,
+}
+
+impl MergeConfirm {
+    /// The open parent PRs `y` merges first, root first (see
+    /// [`crate::work::stack::StackChain::mergeable_ancestors`]); empty
+    /// when the PR is not stacked on an open PR tm can merge.
+    pub fn parents(&self) -> &[crate::work::stack::StackPr] {
+        self.chain
+            .as_ref()
+            .map(|chain| chain.mergeable_ancestors())
+            .unwrap_or_default()
+    }
+
+    /// The merge plan `y` (`include_parents`) or `o` would run.
+    pub fn plan(&self, include_parents: bool) -> Vec<crate::work::stack::PlanStep> {
+        match &self.chain {
+            Some(chain) => {
+                crate::work::stack::plan(&[(self.key.clone(), Some(chain.clone()))], include_parents)
+            }
+            None => Vec::new(),
+        }
+    }
 }
 
 /// The pending batch merge the board's `M` key opens when
@@ -1481,6 +1508,8 @@ pub enum Msg {
         /// should know about (the bounded `gh pr list` call timing out),
         /// mirroring [`Msg::BrowserOptionsResolved`]'s `note`.
         note: Option<String>,
+        /// The resolved PR's stack, carried into [`MergeConfirm::chain`].
+        chain: Option<crate::work::stack::StackChain>,
     },
     /// Accept whichever confirmation overlay is open: for a pending merge,
     /// close it and start the merge ([`Cmd::LaunchMerge`], `tm merge <key>`
@@ -1491,6 +1520,10 @@ pub enum Msg {
     /// Close whichever confirmation overlay is open without acting;
     /// everything is left untouched.
     ConfirmCancel,
+    /// The merge confirmation's second choice (GitHub issue #273): merge
+    /// only the selected PR, into its open parent's branch, instead of the
+    /// whole stack. A no-op unless a [`MergeConfirm`] with parents is open.
+    ConfirmAlternate,
     /// [`Cmd::LaunchMerge`] finished, successfully or not; `message` carries
     /// the full status-line outcome either way (`tm merge`'s own summary --
     /// rebase, push, `gh pr merge`, `status_on_merge` -- on success, or its
@@ -2656,7 +2689,9 @@ fn update_inner(mut app: App, msg: Msg) -> (App, Vec<Cmd>) {
             pr,
             repo_root,
             note,
-        } => merge_pr_resolved(app, key, pr, repo_root, note),
+            chain,
+        } => merge_pr_resolved(app, key, pr, repo_root, note, chain),
+        Msg::ConfirmAlternate => merge_confirm_alternate(app),
         Msg::ConfirmAccept => {
             if let Some(confirm) = app.lane_confirm.take() {
                 launch_lane(app, confirm.key)
@@ -3441,6 +3476,7 @@ fn merge_pr_resolved(
     pr: Option<crate::github::pr::PrInfo>,
     repo_root: Option<std::path::PathBuf>,
     note: Option<String>,
+    chain: Option<crate::work::stack::StackChain>,
 ) -> (App, Vec<Cmd>) {
     match (pr, repo_root) {
         (Some(pr), Some(repo_root)) => {
@@ -3451,6 +3487,7 @@ fn merge_pr_resolved(
                 pr_title: pr.title,
                 repo_root,
                 target_status: app.status_on_merge.clone(),
+                chain,
             });
         }
         _ => {
@@ -3466,14 +3503,46 @@ fn merge_pr_resolved(
 /// confirmation is pending, which [`crate::tui::keymap::map_key`]'s overlay
 /// gating makes unreachable in practice -- kept explicit like
 /// [`merge_pr_action`]'s screen check.
+///
+/// When the PR is stacked on open parents (GitHub issue #273), the parents
+/// merge first: one `tm merge` batch of their keys, root first, then the
+/// selected key.
 fn merge_confirm_accept(mut app: App) -> (App, Vec<Cmd>) {
     let Some(confirm) = app.merge_confirm.take() else {
         return (app, Vec::new());
     };
-    let key = confirm.key;
-    app.status_line = format!("merging {key} via tm merge...");
-    app.pending_merge_launches.insert(key.clone());
-    (app, vec![Cmd::LaunchMerge { keys: vec![key] }])
+    let mut keys: Vec<String> = confirm
+        .parents()
+        .iter()
+        .filter_map(|parent| parent.key.clone())
+        .collect();
+    keys.push(confirm.key);
+    launch_confirmed_merge(app, keys)
+}
+
+/// Handle [`Msg::ConfirmAlternate`]: with a [`MergeConfirm`] whose PR has
+/// open parents open, merge only the selected PR, into its parent's branch
+/// (GitHub issue #273). A no-op for any other overlay, or a PR with no
+/// parents, where `y` already means exactly that.
+fn merge_confirm_alternate(mut app: App) -> (App, Vec<Cmd>) {
+    let has_parents = app
+        .merge_confirm
+        .as_ref()
+        .is_some_and(|confirm| !confirm.parents().is_empty());
+    if !has_parents {
+        return (app, Vec::new());
+    }
+    let Some(confirm) = app.merge_confirm.take() else {
+        return (app, Vec::new());
+    };
+    launch_confirmed_merge(app, vec![confirm.key])
+}
+
+/// Mark `keys` in flight and launch one `tm merge` child for them.
+fn launch_confirmed_merge(mut app: App, keys: Vec<String>) -> (App, Vec<Cmd>) {
+    app.status_line = format!("merging {} via tm merge...", keys.join(", "));
+    app.pending_merge_launches.extend(keys.iter().cloned());
+    (app, vec![Cmd::LaunchMerge { keys }])
 }
 
 /// Handle [`Msg::ConfirmAccept`] for an open [`BatchMergeConfirm`]: move
@@ -6208,7 +6277,73 @@ mod tests {
             pr_title: "[PROJ-1] PR 42".to_string(),
             repo_root: std::path::PathBuf::from("/repo"),
             target_status: Some("Done".to_string()),
+            chain: None,
         }
+    }
+
+    fn stack_pr(number: u64, key: &str, base: &str) -> crate::work::stack::StackPr {
+        crate::work::stack::StackPr {
+            number,
+            key: Some(key.to_string()),
+            branch: format!("{}-fix", key.to_lowercase()),
+            base: base.to_string(),
+            target: base.to_string(),
+        }
+    }
+
+    /// [`merge_confirm_fixture`] with `PROJ-1` stacked on open `PROJ-0`.
+    fn stacked_merge_confirm() -> MergeConfirm {
+        MergeConfirm {
+            chain: Some(crate::work::stack::StackChain {
+                pr: stack_pr(42, "PROJ-1", "proj-0-fix"),
+                ancestors: vec![stack_pr(41, "PROJ-0", "main")],
+            }),
+            ..merge_confirm_fixture()
+        }
+    }
+
+    #[test]
+    fn accepting_a_stacked_merge_merges_the_parents_first() {
+        let app = App {
+            merge_confirm: Some(stacked_merge_confirm()),
+            ..App::new()
+        };
+        let (app, cmds) = update(app, Msg::ConfirmAccept);
+        assert_eq!(
+            cmds,
+            vec![Cmd::LaunchMerge {
+                keys: vec!["PROJ-0".to_string(), "PROJ-1".to_string()],
+            }]
+        );
+        assert!(app.pending_merge_launches.contains("PROJ-0"));
+        assert!(app.pending_merge_launches.contains("PROJ-1"));
+    }
+
+    #[test]
+    fn the_alternate_choice_merges_only_the_stacked_pr() {
+        let app = App {
+            merge_confirm: Some(stacked_merge_confirm()),
+            ..App::new()
+        };
+        let (app, cmds) = update(app, Msg::ConfirmAlternate);
+        assert_eq!(app.merge_confirm, None);
+        assert_eq!(
+            cmds,
+            vec![Cmd::LaunchMerge {
+                keys: vec!["PROJ-1".to_string()],
+            }]
+        );
+    }
+
+    #[test]
+    fn the_alternate_choice_without_parents_does_nothing() {
+        let app = App {
+            merge_confirm: Some(merge_confirm_fixture()),
+            ..App::new()
+        };
+        let (app, cmds) = update(app, Msg::ConfirmAlternate);
+        assert!(cmds.is_empty());
+        assert_eq!(app.merge_confirm, Some(merge_confirm_fixture()));
     }
 
     #[test]
@@ -6262,6 +6397,7 @@ mod tests {
                 pr: Some(pr_info(42, "https://github.com/example/repo/pull/42")),
                 repo_root: Some(std::path::PathBuf::from("/repo")),
                 note: None,
+                chain: None,
             },
         );
         assert_eq!(app.merge_confirm, Some(merge_confirm_fixture()));
@@ -6278,6 +6414,7 @@ mod tests {
                 pr: Some(pr_info(42, "https://github.com/example/repo/pull/42")),
                 repo_root: Some(std::path::PathBuf::from("/repo")),
                 note: None,
+                chain: None,
             },
         );
         assert_eq!(
@@ -6298,6 +6435,7 @@ mod tests {
                 pr: None,
                 repo_root: None,
                 note: None,
+                chain: None,
             },
         );
         assert_eq!(app.merge_confirm, None);
@@ -6315,6 +6453,7 @@ mod tests {
                 pr: None,
                 repo_root: None,
                 note: Some("PR lookup for PROJ-1 timed out after 8s; nothing merged".to_string()),
+                chain: None,
             },
         );
         assert_eq!(
@@ -10430,6 +10569,7 @@ mod tests {
                     pr: None,
                     repo_root: None,
                     note: None,
+                    chain: None,
                 },
             ),
         ];

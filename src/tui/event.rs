@@ -610,6 +610,7 @@ fn net_dispatch_failed(cmd: Cmd) -> Vec<Msg> {
             pr: None,
             repo_root: None,
             note: Some(REASON.to_string()),
+            chain: None,
         }],
         other => {
             debug_assert!(false, "net_dispatch_failed: not a network Cmd: {other:?}");
@@ -3245,6 +3246,33 @@ fn resolve_repo_root_for_pr_lookup(deps: &NetDeps, key: &str) -> Option<std::pat
     }
 }
 
+/// `pr`'s stack for the merge confirmation (GitHub issue #273): its open
+/// parents from `open`, and where it would land after any merged parent's
+/// branch. When listing every PR fails, merged parents are not followed;
+/// `tm merge` itself still switches the base before merging.
+fn merge_stack_chain(
+    deps: &NetDeps,
+    repo_root: &std::path::Path,
+    open: &[crate::github::pr::PrInfo],
+    pr: &crate::github::pr::PrInfo,
+) -> crate::work::stack::StackChain {
+    let all = deps.gh.pr_list_all(repo_root).unwrap_or_default();
+    let terminals = crate::work::stack::terminal_branches(
+        deps.lanes
+            .values()
+            .filter_map(|lane| lane.base_branch.as_deref()),
+        repo_root,
+    );
+    let accept = |token: &str| deps.jira.is_ticket_key(token);
+    crate::work::stack::StackLookup {
+        open,
+        all: &all,
+        terminals: &terminals,
+        accept: &accept,
+    }
+    .chain(pr)
+}
+
 /// Run `Cmd::ResolvePrForMerge`: look up `key`'s open GitHub PR (if any)
 /// ahead of the merge confirmation overlay, reporting the result as
 /// [`Msg::MergePrResolved`]. The same single bounded `gh pr list` call --
@@ -3263,6 +3291,7 @@ fn resolve_pr_for_merge(deps: &NetDeps, key: String) -> Vec<Msg> {
             pr: None,
             repo_root: None,
             note: None,
+            chain: None,
         }];
     };
 
@@ -3272,12 +3301,16 @@ fn resolve_pr_for_merge(deps: &NetDeps, key: String) -> Vec<Msg> {
                 deps.jira.is_ticket_key(token)
             })
             .cloned();
+            let chain = pr
+                .as_ref()
+                .map(|pr| merge_stack_chain(deps, &repo_root, &prs, pr));
             let repo_root = pr.is_some().then_some(repo_root);
             vec![Msg::MergePrResolved {
                 key,
                 pr,
                 repo_root,
                 note: None,
+                chain,
             }]
         }
         Err(crate::github::gh_cli::GhError::Timeout { .. }) => {
@@ -3290,6 +3323,7 @@ fn resolve_pr_for_merge(deps: &NetDeps, key: String) -> Vec<Msg> {
                 pr: None,
                 repo_root: None,
                 note: Some(note),
+                chain: None,
             }]
         }
         Err(err) => {
@@ -3299,6 +3333,7 @@ fn resolve_pr_for_merge(deps: &NetDeps, key: String) -> Vec<Msg> {
                 pr: None,
                 repo_root: None,
                 note: Some(note),
+                chain: None,
             }]
         }
     }
@@ -4367,8 +4402,43 @@ mod tests {
                 pr: Some(pr(42, "[PROJ-1] Fix the thing", "proj-1-fix")),
                 repo_root: Some(std::path::PathBuf::from("/repo")),
                 note: None,
+                chain: Some(crate::work::stack::StackChain {
+                    pr: crate::work::stack::StackPr {
+                        number: 42,
+                        key: Some("PROJ-1".to_string()),
+                        branch: "proj-1-fix".to_string(),
+                        base: "main".to_string(),
+                        target: "main".to_string(),
+                    },
+                    ancestors: Vec::new(),
+                }),
             }]
         );
+    }
+
+    #[test]
+    fn resolve_pr_for_merge_carries_the_prs_open_parents() {
+        let mut deps = net_deps(FakeJiraClient::new());
+        deps.git = Box::new(
+            crate::work::git::FakeGitOps::new()
+                .with_repo_root(Ok(std::path::PathBuf::from("/repo"))),
+        );
+        let mut child = pr(42, "[PROJ-1] Fix the thing", "proj-1-fix");
+        child.base_ref_name = "proj-0-fix".to_string();
+        deps.gh = Box::new(
+            crate::github::gh_cli::FakeGhCli::new()
+                .with_pr_list(Ok(vec![pr(41, "[PROJ-0] Base", "proj-0-fix"), child])),
+        );
+        let msgs = resolve_pr_for_merge(&deps, "PROJ-1".to_string());
+        let Some(Msg::MergePrResolved {
+            chain: Some(chain), ..
+        }) = msgs.first()
+        else {
+            panic!("expected a resolved chain, got {msgs:?}");
+        };
+        let parents: Vec<u64> = chain.ancestors.iter().map(|pr| pr.number).collect();
+        assert_eq!(parents, [41]);
+        assert_eq!(chain.pr.target, "proj-0-fix");
     }
 
     #[test]
@@ -4393,6 +4463,7 @@ mod tests {
                 pr: None,
                 repo_root: None,
                 note: None,
+                chain: None,
             }]
         );
     }
@@ -4420,6 +4491,7 @@ mod tests {
                 pr: None,
                 repo_root: None,
                 note: Some("PR lookup for PROJ-1 timed out after 8s; nothing merged".to_string()),
+                chain: None,
             }]
         );
     }

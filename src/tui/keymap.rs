@@ -232,6 +232,7 @@ pub fn map_key(
     if show_confirm {
         return match key {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Some(Msg::ConfirmAccept),
+            KeyCode::Char('o') | KeyCode::Char('O') => Some(Msg::ConfirmAlternate),
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
                 Some(Msg::ConfirmCancel)
             }
@@ -2757,7 +2758,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_confirm_overlay_binds_confirm_cancel_and_nothing_else() {
+    fn merge_confirm_overlay_binds_confirm_alternate_cancel_and_nothing_else() {
         let confirm_keys = [KeyCode::Char('y'), KeyCode::Char('Y'), KeyCode::Enter];
         for key in confirm_keys {
             assert_eq!(
@@ -2838,6 +2839,27 @@ mod tests {
                 "{key:?} should be inert while the merge prompt is up"
             );
         }
+        // `o` picks the merge confirmation's second choice: this PR only,
+        // into its stacked parent's branch (GitHub issue #273).
+        assert_eq!(
+            map_key(
+                &Screen::Board,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                RetroOverlay::None,
+                false,
+                false,
+                KeyCode::Char('o')
+            ),
+            Some(Msg::ConfirmAlternate)
+        );
     }
 
     #[test]
