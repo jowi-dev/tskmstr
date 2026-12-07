@@ -1520,7 +1520,11 @@ pub fn run_merge_batch(
     for (i, step) in steps.iter().enumerate() {
         let key = &step.key;
         writeln!(out, "=== [{}/{total}] {key} ===", i + 1)?;
-        if let Some(parent) = step.after.iter().find(|parent| waiting.contains(parent.as_str())) {
+        if let Some(parent) = step
+            .after
+            .iter()
+            .find(|parent| waiting.contains(parent.as_str()))
+        {
             writeln!(out, "{key}: waiting for parent {parent} to merge")?;
             waiting.insert(key);
             held.push(step);
@@ -1771,6 +1775,10 @@ pub enum ParentChoice {
     Without,
 }
 
+/// Asks the operator whether to merge the listed open parent PRs too; see
+/// [`resolve_merge_keys`].
+pub type ParentPrompt<'a> = dyn FnMut(&[stack::StackPr]) -> bool + 'a;
+
 /// The keys `tm merge` should merge for `keys`, after offering each PR's
 /// open stacked parents (GitHub issue #273).
 ///
@@ -1788,7 +1796,7 @@ pub fn resolve_merge_keys(
     deps: &MergeDeps<'_>,
     keys: &[String],
     choice: ParentChoice,
-    ask: Option<&mut dyn FnMut(&[stack::StackPr]) -> bool>,
+    ask: Option<&mut ParentPrompt<'_>>,
     out: &mut dyn Write,
 ) -> Result<Vec<String>, MergeError> {
     let requested = plan_merge(deps, keys)?;
@@ -2258,11 +2266,7 @@ fn prepare_merge(
     let number = pr.number;
     let branch = pr.head_ref_name.clone();
     let title = pr.title.clone();
-    writeln!(
-        out,
-        "found PR #{number} ({branch} -> {})",
-        pr.base_ref_name
-    )?;
+    writeln!(out, "found PR #{number} ({branch} -> {})", pr.base_ref_name)?;
     let base = land_on_live_base(deps, &repo_root, &prs, pr, out)?;
     ensure_base_not_red(deps, &repo_root, &base, out)?;
 
@@ -5552,10 +5556,8 @@ mod tests {
 
     #[test]
     fn batch_holds_a_child_back_until_its_conflicted_parent_merges() {
-        let fx = stacked_batch_fixture(&[
-            BatchTicket::Clean,
-            BatchTicket::Conflict { resolves: true },
-        ]);
+        let fx =
+            stacked_batch_fixture(&[BatchTicket::Clean, BatchTicket::Conflict { resolves: true }]);
 
         let (result, out) = run_batch(&fx.deps(), &keys(2));
 
@@ -5618,7 +5620,9 @@ mod tests {
             &fx.deps(),
             &["PROJ-3".to_string()],
             choice,
-            answer.is_some().then_some(&mut ask as &mut dyn FnMut(&[stack::StackPr]) -> bool),
+            answer
+                .is_some()
+                .then_some(&mut ask as &mut ParentPrompt<'_>),
             &mut out,
         )
         .expect("resolves");

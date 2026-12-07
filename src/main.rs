@@ -2733,7 +2733,7 @@ fn run_merge_cmd(
             keys
         } else {
             let mut ask = ask_merge_parents;
-            let ask: Option<&mut dyn FnMut(&[tskmstr::work::stack::StackPr]) -> bool> =
+            let ask: Option<&mut tskmstr::work::merge::ParentPrompt<'_>> =
                 std::io::IsTerminal::is_terminal(&std::io::stdin()).then_some(&mut ask);
             match tskmstr::work::merge::resolve_merge_keys(&deps, &keys, parents, ask, &mut stdout)
             {

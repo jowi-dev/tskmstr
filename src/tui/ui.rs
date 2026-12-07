@@ -4039,13 +4039,19 @@ mod tests {
             ..App::new()
         };
         let text = buffer_text(&render_with_size(&app, 160, 48));
-        assert!(text.contains("Also merge parent PR #41 (PROJ-0)?"), "{text}");
+        assert!(
+            text.contains("Also merge parent PR #41 (PROJ-0)?"),
+            "{text}"
+        );
         assert!(text.contains("1. PROJ-0 PR #41 -> main (parent)"), "{text}");
         assert!(
             text.contains("2. PROJ-1 PR #42 -> main (base switches from proj-0-fix)"),
             "{text}"
         );
-        assert!(text.contains("o merges only PR #42, into proj-0-fix"), "{text}");
+        assert!(
+            text.contains("o merges only PR #42, into proj-0-fix"),
+            "{text}"
+        );
         assert!(text.contains("o this PR only"), "{text}");
     }
 

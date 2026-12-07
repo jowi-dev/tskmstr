@@ -98,7 +98,7 @@ impl StackLookup<'_> {
         let mut current = base.to_string();
         let mut seen = HashSet::new();
         while seen.insert(current.clone()) {
-            if self.terminals.iter().any(|branch| *branch == current)
+            if self.terminals.contains(&current)
                 || self.open.iter().any(|pr| pr.head_ref_name == current)
             {
                 break;

@@ -720,9 +720,10 @@ impl MergeConfirm {
     /// The merge plan `y` (`include_parents`) or `o` would run.
     pub fn plan(&self, include_parents: bool) -> Vec<crate::work::stack::PlanStep> {
         match &self.chain {
-            Some(chain) => {
-                crate::work::stack::plan(&[(self.key.clone(), Some(chain.clone()))], include_parents)
-            }
+            Some(chain) => crate::work::stack::plan(
+                &[(self.key.clone(), Some(chain.clone()))],
+                include_parents,
+            ),
             None => Vec::new(),
         }
     }
