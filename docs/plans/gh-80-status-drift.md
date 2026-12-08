@@ -42,6 +42,7 @@ Path → status the ticket should reach → what actually happens.
 | PR merged outside tm, Jira backend | Done | nothing | `MergedNotDone` |
 | PR deliberately written with `Refs #N` (the ticket needs more than the PR, e.g. a manual acceptance step) | stays open on purpose | stays open | `MergedNotDone`: a **true positive for the rule, but not drift**. Don't fix it: pass the keys you do want moved to `tm drift --fix KEY...` |
 | Ticket In Progress, run died, no PR | a human decision | stays In Progress | `Stalled` (never auto-fixed) |
+| Ticket In Progress, lane escalated (`blocked`), no PR | a human decision | stays In Progress | `Blocked` (never auto-fixed, #277) |
 
 ## `tm drift`
 
@@ -52,7 +53,7 @@ these rules in severity order:
 1. PR merged, ticket not done → `MergedNotDone` (fix: `status_on_merge`, else `Done`)
 2. ticket new-category and (PR open, or run `done`/`review`) → `FinishedStillNew` (fix: `status_on_pr`, else `In Review`)
 3. ticket new-category and run `running`/`hibernated` → `RunningStillNew` (fix: `status_on_run_start`, else `In Progress`)
-4. ticket in progress, no live run (`queued`/`running`/`hibernated`/`blocked`), no open PR, latest run started more than `--stall-hours` ago (default 24) → `Stalled` (no fix)
+4. ticket in progress, no live run (`queued`/`running`/`hibernated`), no open PR, latest run started more than `--stall-hours` ago (default 24) → `Blocked` when that run is `blocked` (it escalated to a human and has ended, #277), otherwise `Stalled` (no fix for either)
 
 A done-category ticket never drifts. A ticket with no runs has no age, so it
 is never reported as stalled.

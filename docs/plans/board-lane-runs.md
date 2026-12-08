@@ -44,6 +44,10 @@ card — the execution counterpart to stream 4's `a` audit action.
   Starting/Running/Waiting, `w` sets a status message ("lane run already
   active for KEY") instead of opening the picker. Terminal runs (Done/
   Failed) do not block a relaunch.
+- **A blocked run refuses a relaunch too** (#277): the run has ended, but
+  its escalation needs an answer first. `w` says so and names the command
+  that ends the run ("lane run for KEY is blocked: answer its escalation,
+  then end the run with `tm runs finish RUN_ID --status failed`").
 
 ## Indicator mapping
 
@@ -54,7 +58,8 @@ ticket's latest `kind = "lane"` run plus the pending-launch set:
 | --- | --- |
 | launch child in flight (no run row yet) | Starting |
 | `Queued` / `Running`, last event not `await` | Running |
-| `Running` + last event `await`, or `Blocked` | Waiting |
+| `Running` + last event `await` | Waiting |
+| `Blocked` | Blocked, labeled with the time since the run ended (`run: blocked 3d2h`, bold magenta; #277) |
 | `Review` / `Done` | Done |
 | `Failed` | Failed |
 

@@ -10,8 +10,9 @@
 //! [`crate::ticketing::reconcile_status`], the same advisory path `tm
 //! merge` uses, so a ticket already in the target status is reported as
 //! such rather than warned about.
-//! [`Drift::Stalled`] never has a suggested transition: whether a stalled
-//! ticket should be resumed, re-queued, or closed is a human call.
+//! [`Drift::Stalled`] and [`Drift::Blocked`] never have a suggested
+//! transition: whether such a ticket should be resumed, re-queued, or
+//! closed is a human call.
 //!
 //! See `docs/plans/gh-80-status-drift.md` for the drift matrix this
 //! command is the safety net for.
@@ -30,7 +31,8 @@ use crate::ticketing::error::ProviderError;
 use crate::ticketing::provider::{TicketProvider, TicketQuery};
 use crate::ticketing::{StatusTransition, reconcile_status};
 
-/// Default [`Drift::Stalled`] threshold, in hours, for `--stall-hours`.
+/// Default [`Drift::Stalled`] and [`Drift::Blocked`] threshold, in hours,
+/// for `--stall-hours`.
 pub const DEFAULT_STALL_HOURS: i64 = 24;
 
 /// One project `tm drift` audits: a repo and the ticket backend its
@@ -52,7 +54,7 @@ pub struct DriftProject<'a> {
 pub struct DriftOptions<'a> {
     /// Apply each finding's suggested transition.
     pub fix: bool,
-    /// [`Drift::Stalled`] threshold in hours.
+    /// [`Drift::Stalled`] and [`Drift::Blocked`] threshold in hours.
     pub stall_hours: i64,
     /// Restrict listing (and `fix`) to these ticket keys, compared
     /// case-insensitively; empty means every drifted ticket. Lets an
@@ -75,7 +77,8 @@ pub struct DriftedTicket {
     pub run: Option<RunStatus>,
     /// Lifecycle of its PR, if one was found.
     pub pr: Option<PrLifecycle>,
-    /// Status `--fix` would move it to; `None` for [`Drift::Stalled`].
+    /// Status `--fix` would move it to; `None` for [`Drift::Stalled`] and
+    /// [`Drift::Blocked`].
     pub target: Option<String>,
 }
 
@@ -97,13 +100,13 @@ pub enum DriftError {
 /// `status_on_*` key for the hook that should have fired, falling back to
 /// the GitHub backend's own vocabulary (which Jira-shaped targets
 /// normalize onto anyway) when the key is unset. `None` for
-/// [`Drift::Stalled`].
+/// [`Drift::Stalled`] and [`Drift::Blocked`].
 pub fn suggested_target(drift: Drift, config: &Config) -> Option<String> {
     let (configured, fallback) = match drift {
         Drift::MergedNotDone => (&config.status_on_merge, "Done"),
         Drift::FinishedStillNew => (&config.status_on_pr, "In Review"),
         Drift::RunningStillNew => (&config.status_on_run_start, "In Progress"),
-        Drift::Stalled => return None,
+        Drift::Stalled | Drift::Blocked => return None,
     };
     Some(configured.clone().unwrap_or_else(|| fallback.to_string()))
 }
@@ -579,6 +582,7 @@ mod tests {
             Some("Done")
         );
         assert_eq!(suggested_target(Drift::Stalled, &config), None);
+        assert_eq!(suggested_target(Drift::Blocked, &config), None);
     }
 
     #[test]

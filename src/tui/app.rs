@@ -520,9 +520,16 @@ pub enum RunIndicator {
     /// not currently awaiting input.
     Running,
     /// The latest lane run is [`RunStatus::Running`] and its most recent
-    /// event was `await` (see [`crate::runs::is_awaiting_input`]), or it is
-    /// [`RunStatus::Blocked`].
+    /// event was `await` (see [`crate::runs::is_awaiting_input`]): a live
+    /// agent is waiting for input.
     Waiting,
+    /// The latest lane run is [`RunStatus::Blocked`]: it escalated to a
+    /// human and ended, so nothing is working on the ticket (GitHub issue
+    /// #277). `age_secs` is how long ago it ended.
+    Blocked {
+        /// Seconds since the blocked run ended.
+        age_secs: i64,
+    },
     /// The latest lane run finished successfully ([`RunStatus::Review`] or
     /// [`RunStatus::Done`]).
     Done,
@@ -540,7 +547,8 @@ pub enum RunIndicator {
 
 /// Pure precedence rule for deriving a ticket's [`RunIndicator`] from
 /// whether a launcher child is in flight for it (`pending`) and its latest
-/// `kind = "lane"` run's `(status, awaiting_input)`, if any exists.
+/// `kind = "lane"` run's `(status, awaiting_input, ended_age_secs)`, if any
+/// exists.
 ///
 /// A run row, once it exists, is fresher truth than the pending flag -- it
 /// reflects what `prepare_run_lane` actually recorded, whereas `pending`
@@ -549,7 +557,9 @@ pub enum RunIndicator {
 /// exists, its status decides the indicator regardless of `pending`.
 ///
 /// Mapping, per `docs/plans/board-lane-runs.md`'s "Indicator mapping" table:
-/// 1. `Running` + awaiting input, or `Blocked` -> [`RunIndicator::Waiting`].
+/// 1. `Running` + awaiting input -> [`RunIndicator::Waiting`];
+///    `Blocked` -> [`RunIndicator::Blocked`], aged by `ended_age_secs`
+///    (`0` when unknown).
 /// 2. `Queued`/`Running`, not awaiting -> [`RunIndicator::Running`].
 /// 3. `Review`/`Done` -> [`RunIndicator::Done`].
 /// 4. `Failed` -> [`RunIndicator::Failed`].
@@ -558,17 +568,22 @@ pub enum RunIndicator {
 /// 7. No run recorded at all, but a launch is pending ->
 ///    [`RunIndicator::Starting`].
 /// 8. Otherwise: no badge.
-pub fn lane_run_indicator(pending: bool, run: Option<(RunStatus, bool)>) -> Option<RunIndicator> {
+pub fn lane_run_indicator(
+    pending: bool,
+    run: Option<(RunStatus, bool, Option<i64>)>,
+) -> Option<RunIndicator> {
     match run {
-        Some((RunStatus::Running, true)) => Some(RunIndicator::Waiting),
-        Some((RunStatus::Blocked, _)) => Some(RunIndicator::Waiting),
-        Some((RunStatus::Queued, _)) => Some(RunIndicator::Running),
-        Some((RunStatus::Running, false)) => Some(RunIndicator::Running),
-        Some((RunStatus::Review, _)) => Some(RunIndicator::Done),
-        Some((RunStatus::Done, _)) => Some(RunIndicator::Done),
-        Some((RunStatus::Failed, _)) => Some(RunIndicator::Failed),
-        Some((RunStatus::Interrupted, _)) => Some(RunIndicator::Interrupted),
-        Some((RunStatus::Hibernated, _)) => Some(RunIndicator::Hibernated),
+        Some((RunStatus::Running, true, _)) => Some(RunIndicator::Waiting),
+        Some((RunStatus::Blocked, _, ended_age_secs)) => Some(RunIndicator::Blocked {
+            age_secs: ended_age_secs.unwrap_or(0),
+        }),
+        Some((RunStatus::Queued, _, _)) => Some(RunIndicator::Running),
+        Some((RunStatus::Running, false, _)) => Some(RunIndicator::Running),
+        Some((RunStatus::Review, _, _)) => Some(RunIndicator::Done),
+        Some((RunStatus::Done, _, _)) => Some(RunIndicator::Done),
+        Some((RunStatus::Failed, _, _)) => Some(RunIndicator::Failed),
+        Some((RunStatus::Interrupted, _, _)) => Some(RunIndicator::Interrupted),
+        Some((RunStatus::Hibernated, _, _)) => Some(RunIndicator::Hibernated),
         None if pending => Some(RunIndicator::Starting),
         None => None,
     }
@@ -3615,7 +3630,10 @@ fn bots_action(mut app: App) -> (App, Vec<Cmd>) {
 /// lane run (pending launch, or [`RunIndicator::Starting`]/`Running`/
 /// `Waiting` in `lane_run_status`), sets a status message instead of
 /// launching another one -- terminal indicators (`Done`/`Failed`) don't
-/// block a relaunch. Otherwise: zero configured (repo-compatible) lanes sets
+/// block a relaunch. A [`RunIndicator::Blocked`] run also refuses a
+/// relaunch, so its escalation is answered first. Its message says the run
+/// is blocked, not active, and names `tm runs finish` as the command that
+/// ends it. Otherwise: zero configured (repo-compatible) lanes sets
 /// a status message -- noting how many lanes were hidden for a backend
 /// mismatch (`hidden_lane_count`) when that's why the list is empty, rather
 /// than claiming nothing is configured at all; exactly one lane launches
@@ -3638,6 +3656,16 @@ fn lane_run_action(mut app: App) -> (App, Vec<Cmd>) {
     let key = ticket.key.clone();
     let blocker_keys = ticket.readiness.blocker_labels();
 
+    if matches!(
+        app.lane_run_status.get(&key),
+        Some(RunIndicator::Blocked { .. })
+    ) {
+        app.status_line = format!(
+            "lane run for {key} is blocked: answer its escalation, then end the run \
+             with `tm runs finish RUN_ID --status failed`"
+        );
+        return (app, Vec::new());
+    }
     let active = app.pending_lane_launches.contains(&key)
         || matches!(
             app.lane_run_status.get(&key),
@@ -8731,11 +8759,11 @@ mod tests {
     #[test]
     fn lane_run_indicator_running_and_awaiting_is_waiting() {
         assert_eq!(
-            lane_run_indicator(true, Some((RunStatus::Running, true))),
+            lane_run_indicator(true, Some((RunStatus::Running, true, None))),
             Some(RunIndicator::Waiting)
         );
         assert_eq!(
-            lane_run_indicator(false, Some((RunStatus::Running, true))),
+            lane_run_indicator(false, Some((RunStatus::Running, true, None))),
             Some(RunIndicator::Waiting)
         );
     }
@@ -8743,27 +8771,31 @@ mod tests {
     #[test]
     fn lane_run_indicator_hibernated_is_its_own_badge() {
         assert_eq!(
-            lane_run_indicator(true, Some((RunStatus::Hibernated, false))),
+            lane_run_indicator(true, Some((RunStatus::Hibernated, false, None))),
             Some(RunIndicator::Hibernated)
         );
     }
 
     #[test]
-    fn lane_run_indicator_blocked_is_waiting() {
+    fn lane_run_indicator_blocked_is_its_own_badge_with_its_age() {
         assert_eq!(
-            lane_run_indicator(true, Some((RunStatus::Blocked, false))),
-            Some(RunIndicator::Waiting)
+            lane_run_indicator(true, Some((RunStatus::Blocked, false, Some(7200)))),
+            Some(RunIndicator::Blocked { age_secs: 7200 })
+        );
+        assert_eq!(
+            lane_run_indicator(false, Some((RunStatus::Blocked, false, None))),
+            Some(RunIndicator::Blocked { age_secs: 0 })
         );
     }
 
     #[test]
     fn lane_run_indicator_running_not_awaiting_is_running() {
         assert_eq!(
-            lane_run_indicator(true, Some((RunStatus::Running, false))),
+            lane_run_indicator(true, Some((RunStatus::Running, false, None))),
             Some(RunIndicator::Running)
         );
         assert_eq!(
-            lane_run_indicator(false, Some((RunStatus::Running, false))),
+            lane_run_indicator(false, Some((RunStatus::Running, false, None))),
             Some(RunIndicator::Running)
         );
     }
@@ -8771,7 +8803,7 @@ mod tests {
     #[test]
     fn lane_run_indicator_queued_is_running() {
         assert_eq!(
-            lane_run_indicator(false, Some((RunStatus::Queued, false))),
+            lane_run_indicator(false, Some((RunStatus::Queued, false, None))),
             Some(RunIndicator::Running)
         );
     }
@@ -8779,11 +8811,11 @@ mod tests {
     #[test]
     fn lane_run_indicator_review_and_done_are_done() {
         assert_eq!(
-            lane_run_indicator(false, Some((RunStatus::Review, false))),
+            lane_run_indicator(false, Some((RunStatus::Review, false, None))),
             Some(RunIndicator::Done)
         );
         assert_eq!(
-            lane_run_indicator(false, Some((RunStatus::Done, false))),
+            lane_run_indicator(false, Some((RunStatus::Done, false, None))),
             Some(RunIndicator::Done)
         );
     }
@@ -8791,7 +8823,7 @@ mod tests {
     #[test]
     fn lane_run_indicator_failed_is_failed() {
         assert_eq!(
-            lane_run_indicator(false, Some((RunStatus::Failed, false))),
+            lane_run_indicator(false, Some((RunStatus::Failed, false, None))),
             Some(RunIndicator::Failed)
         );
     }
@@ -8799,7 +8831,7 @@ mod tests {
     #[test]
     fn lane_run_indicator_interrupted_is_interrupted() {
         assert_eq!(
-            lane_run_indicator(false, Some((RunStatus::Interrupted, false))),
+            lane_run_indicator(false, Some((RunStatus::Interrupted, false, None))),
             Some(RunIndicator::Interrupted)
         );
     }
@@ -8820,7 +8852,7 @@ mod tests {
         // pending: the row is fresher truth, so the terminal indicator wins
         // rather than Starting.
         assert_eq!(
-            lane_run_indicator(true, Some((RunStatus::Done, false))),
+            lane_run_indicator(true, Some((RunStatus::Done, false, None))),
             Some(RunIndicator::Done)
         );
     }
@@ -9951,6 +9983,22 @@ mod tests {
             assert!(!app.show_lane_picker);
             assert!(cmds.is_empty());
         }
+    }
+
+    #[test]
+    fn lane_run_action_with_blocked_indicator_names_the_unblock_command() {
+        let mut app = board_with(vec![ticket("PROJ-1")], 0)
+            .with_lane_names(vec!["backend".to_string(), "frontend".to_string()]);
+        app.lane_run_status
+            .insert("PROJ-1".to_string(), RunIndicator::Blocked { age_secs: 60 });
+        let (app, cmds) = update(app, Msg::LaneRunAction);
+        assert_eq!(
+            app.status_line,
+            "lane run for PROJ-1 is blocked: answer its escalation, then end the run \
+             with `tm runs finish RUN_ID --status failed`"
+        );
+        assert!(!app.show_lane_picker);
+        assert!(cmds.is_empty());
     }
 
     #[test]

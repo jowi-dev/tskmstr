@@ -71,6 +71,12 @@ pub enum Drift {
     /// suggested transition: a human has to decide whether to resume,
     /// re-queue, or close it.
     Stalled,
+    /// The ticket is in progress, its latest lane run ended as `blocked`
+    /// (escalated to a human) more than the stall threshold ago, and no PR
+    /// is open. A blocked run has ended, so nothing is working on the
+    /// ticket until a human answers the escalation (GitHub issue #277). No
+    /// suggested transition, like [`Drift::Stalled`].
+    Blocked,
 }
 
 impl Drift {
@@ -81,6 +87,7 @@ impl Drift {
             Drift::FinishedStillNew => "work finished, ticket still not started",
             Drift::RunningStillNew => "run in progress, ticket still not started",
             Drift::Stalled => "in progress with no live run or open PR",
+            Drift::Blocked => "lane run blocked, needs a human",
         }
     }
 }
@@ -90,8 +97,9 @@ impl Drift {
 /// Rules are checked in severity order, so a ticket matching several
 /// reports the one whose fix moves it furthest: a merged PR beats a
 /// finished run, which beats a running one. A done-category ticket never
-/// drifts. `stall_hours` is the [`Drift::Stalled`] threshold; a ticket with
-/// no runs at all has no age and is never reported stalled.
+/// drifts. `stall_hours` is the threshold for [`Drift::Stalled`] and
+/// [`Drift::Blocked`]; a ticket with no runs at all has no age and is never
+/// reported stalled.
 pub fn detect_drift(input: &DriftInput, stall_hours: i64) -> Option<Drift> {
     use RunStatus as R;
 
@@ -112,12 +120,16 @@ pub fn detect_drift(input: &DriftInput, stall_hours: i64) -> Option<Drift> {
         };
     }
 
-    let live = matches!(
-        input.run,
-        Some(R::Queued | R::Running | R::Hibernated | R::Blocked)
-    );
+    let live = matches!(input.run, Some(R::Queued | R::Running | R::Hibernated));
     let stale = input.run_age_hours.is_some_and(|age| age > stall_hours);
-    (!live && !pr_open && stale).then_some(Drift::Stalled)
+    if live || pr_open || !stale {
+        return None;
+    }
+    Some(if input.run == Some(R::Blocked) {
+        Drift::Blocked
+    } else {
+        Drift::Stalled
+    })
 }
 
 #[cfg(test)]
@@ -217,12 +229,7 @@ mod tests {
 
     #[test]
     fn in_progress_with_live_run_or_open_pr_is_not_stalled() {
-        for status in [
-            RunStatus::Running,
-            RunStatus::Queued,
-            RunStatus::Hibernated,
-            RunStatus::Blocked,
-        ] {
+        for status in [RunStatus::Running, RunStatus::Queued, RunStatus::Hibernated] {
             let i = DriftInput {
                 category: TicketCategory::InProgress,
                 run: Some(status),
@@ -238,6 +245,34 @@ mod tests {
             pr: Some(PrLifecycle::Open),
         };
         assert_eq!(detect_drift(&i, 24), None);
+    }
+
+    #[test]
+    fn in_progress_with_old_blocked_run_and_no_open_pr_is_blocked() {
+        let i = DriftInput {
+            category: TicketCategory::InProgress,
+            run: Some(RunStatus::Blocked),
+            run_age_hours: Some(25),
+            pr: None,
+        };
+        assert_eq!(detect_drift(&i, 24), Some(Drift::Blocked));
+    }
+
+    #[test]
+    fn blocked_run_within_stall_window_or_with_open_pr_is_not_drift() {
+        let fresh = DriftInput {
+            category: TicketCategory::InProgress,
+            run: Some(RunStatus::Blocked),
+            run_age_hours: Some(24),
+            pr: None,
+        };
+        assert_eq!(detect_drift(&fresh, 24), None);
+        let with_pr = DriftInput {
+            pr: Some(PrLifecycle::Open),
+            run_age_hours: Some(100),
+            ..fresh
+        };
+        assert_eq!(detect_drift(&with_pr, 24), None);
     }
 
     #[test]

@@ -184,7 +184,9 @@ pub fn audit_indicator_label(indicator: AuditIndicator) -> &'static str {
 /// The style for a board ticket's [`RunIndicator`] badge: identical per-state
 /// colors to [`audit_indicator_style`] (`Waiting` bold yellow, `Running`
 /// cyan, `Starting` dim, `Done` green, `Failed` red, `Interrupted` yellow;
-/// `Hibernated`, which has no audit counterpart, is dim like `Starting`),
+/// `Hibernated`, which has no audit counterpart, is dim like `Starting`;
+/// `Blocked`, also lane-only, is bold magenta so an escalated run never
+/// reads as a live agent waiting for input),
 /// since both badges signal the same underlying run lifecycle -- just for
 /// different `kind`s of run.
 pub fn run_indicator_style(indicator: RunIndicator) -> Style {
@@ -196,13 +198,18 @@ pub fn run_indicator_style(indicator: RunIndicator) -> Style {
         RunIndicator::Failed => Style::new().fg(Color::Red),
         RunIndicator::Interrupted => Style::new().fg(Color::Yellow),
         RunIndicator::Hibernated => DIM,
+        RunIndicator::Blocked { .. } => {
+            Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD)
+        }
     }
 }
 
 /// Short label text for `indicator`, rendered as a board ticket card's
-/// lane-run badge line (see [`run_indicator_style`] for its color).
-pub fn run_indicator_label(indicator: RunIndicator) -> &'static str {
-    match indicator {
+/// lane-run badge line (see [`run_indicator_style`] for its color). A
+/// blocked run's label carries how long ago it ended, e.g.
+/// `run: blocked 3d2h`.
+pub fn run_indicator_label(indicator: RunIndicator) -> String {
+    let label = match indicator {
         RunIndicator::Starting => "run: starting",
         RunIndicator::Running => "run: running",
         RunIndicator::Waiting => "run: waiting",
@@ -210,7 +217,11 @@ pub fn run_indicator_label(indicator: RunIndicator) -> &'static str {
         RunIndicator::Failed => "run: failed",
         RunIndicator::Interrupted => "run: interrupted",
         RunIndicator::Hibernated => "run: hibernated",
-    }
+        RunIndicator::Blocked { age_secs } => {
+            return format!("run: blocked {}", crate::cli::runs::format_age(age_secs));
+        }
+    };
+    label.to_string()
 }
 
 /// The single-column glyph drawn beside a board card's key for its
@@ -580,6 +591,19 @@ mod tests {
             run_indicator_style(RunIndicator::Interrupted).fg,
             Some(Color::Yellow)
         );
+        let blocked = run_indicator_style(RunIndicator::Blocked { age_secs: 0 });
+        assert_eq!(blocked.fg, Some(Color::Magenta));
+        assert!(blocked.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn run_indicator_label_shows_how_long_a_run_has_been_blocked() {
+        assert_eq!(
+            run_indicator_label(RunIndicator::Blocked {
+                age_secs: 3 * 86400 + 7200
+            }),
+            "run: blocked 3d2h"
+        );
     }
 
     #[test]
@@ -592,6 +616,7 @@ mod tests {
             RunIndicator::Failed,
             RunIndicator::Interrupted,
             RunIndicator::Hibernated,
+            RunIndicator::Blocked { age_secs: 0 },
         ] {
             assert_eq!(run_indicator_style(indicator).bg, None);
         }
@@ -812,6 +837,7 @@ mod tests {
             run_indicator_label(RunIndicator::Failed),
             run_indicator_label(RunIndicator::Interrupted),
             run_indicator_label(RunIndicator::Hibernated),
+            run_indicator_label(RunIndicator::Blocked { age_secs: 0 }),
         ];
         let unique: std::collections::HashSet<_> = labels.iter().collect();
         assert_eq!(unique.len(), labels.len(), "labels must be distinct");
