@@ -2390,7 +2390,9 @@ fn draw_merge_confirm(frame: &mut Frame, app: &App) {
     let Some(confirm) = &app.merge_confirm else {
         return;
     };
-    let area = centered_rect(60, 40, frame.area());
+    let parents = confirm.parents();
+    let height = if parents.is_empty() { 40 } else { 60 };
+    let area = centered_rect(60, height, frame.area());
     frame.render_widget(Clear, area);
 
     let target_line = match &confirm.target_status {
@@ -2400,17 +2402,58 @@ fn draw_merge_confirm(frame: &mut Frame, app: &App) {
             confirm.key
         ),
     };
-    let lines = vec![
+    let mut lines = vec![
         Line::from(format!(
             "Merge PR #{} for {}?",
             confirm.pr_number, confirm.key
         )),
         Line::from(confirm.pr_title.clone()),
         Line::from(""),
-        Line::from(target_line),
-        Line::from(""),
-        Line::from("y/Enter merge   n/Esc cancel"),
     ];
+    // The stack (GitHub issue #273): name each open parent, and show the
+    // order and landing branch of every PR either choice merges.
+    if parents.is_empty() {
+        if let Some(step) = confirm.plan(false).first() {
+            lines.push(Line::from(format!(
+                "lands on: {}",
+                crate::work::merge::describe_step(step)
+            )));
+            lines.push(Line::from(""));
+        }
+    } else {
+        for parent in parents {
+            lines.push(Line::from(format!(
+                "Also merge parent PR #{} ({})?",
+                parent.number,
+                parent.key.as_deref().unwrap_or_default()
+            )));
+        }
+        lines.push(Line::from("y merges, in order:"));
+        for (i, step) in confirm.plan(true).iter().enumerate() {
+            lines.push(Line::from(format!(
+                "  {}. {}",
+                i + 1,
+                crate::work::merge::describe_step(step)
+            )));
+        }
+        let parent_branch = confirm
+            .chain
+            .as_ref()
+            .map(|chain| chain.pr.target.clone())
+            .unwrap_or_default();
+        lines.push(Line::from(format!(
+            "o merges only PR #{}, into {parent_branch}",
+            confirm.pr_number
+        )));
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(target_line));
+    lines.push(Line::from(""));
+    lines.push(Line::from(if parents.is_empty() {
+        "y/Enter merge   n/Esc cancel"
+    } else {
+        "y/Enter merge stack   o this PR only   n/Esc cancel"
+    }));
     let paragraph = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
@@ -2443,6 +2486,9 @@ fn draw_batch_merge_confirm(frame: &mut Frame, app: &App) {
             .map(|key| Line::from(format!("  {key}"))),
     );
     lines.push(Line::from(""));
+    lines.push(Line::from(
+        "tm merge merges stacked parents before their children",
+    ));
     lines.push(Line::from("y/Enter merge all   n/Esc cancel"));
     let paragraph = Paragraph::new(lines).block(
         Block::default()
@@ -3957,6 +4003,7 @@ mod tests {
                 pr_title: "[PROJ-1] Fix the thing".to_string(),
                 repo_root: std::path::PathBuf::from("/repo"),
                 target_status: Some("Done".to_string()),
+                chain: None,
             }),
             ..App::new()
         };
@@ -3966,6 +4013,46 @@ mod tests {
         assert!(text.contains("[PROJ-1] Fix the thing"));
         assert!(text.contains("then move PROJ-1 to Done"));
         assert!(text.contains("y/Enter merge"));
+    }
+
+    #[test]
+    fn draws_merge_confirm_overlay_with_the_stack_plan_and_both_choices() {
+        let link = |number: u64, key: &str, branch: &str, base: &str| crate::work::stack::StackPr {
+            number,
+            key: Some(key.to_string()),
+            branch: branch.to_string(),
+            base: base.to_string(),
+            target: base.to_string(),
+        };
+        let app = App {
+            merge_confirm: Some(crate::tui::app::MergeConfirm {
+                key: "PROJ-1".to_string(),
+                pr_number: 42,
+                pr_title: "[PROJ-1] Fix the thing".to_string(),
+                repo_root: std::path::PathBuf::from("/repo"),
+                target_status: None,
+                chain: Some(crate::work::stack::StackChain {
+                    pr: link(42, "PROJ-1", "proj-1-fix", "proj-0-fix"),
+                    ancestors: vec![link(41, "PROJ-0", "proj-0-fix", "main")],
+                }),
+            }),
+            ..App::new()
+        };
+        let text = buffer_text(&render_with_size(&app, 160, 48));
+        assert!(
+            text.contains("Also merge parent PR #41 (PROJ-0)?"),
+            "{text}"
+        );
+        assert!(text.contains("1. PROJ-0 PR #41 -> main (parent)"), "{text}");
+        assert!(
+            text.contains("2. PROJ-1 PR #42 -> main (base switches from proj-0-fix)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("o merges only PR #42, into proj-0-fix"),
+            "{text}"
+        );
+        assert!(text.contains("o this PR only"), "{text}");
     }
 
     #[test]
@@ -4036,6 +4123,7 @@ mod tests {
                 pr_title: "[PROJ-1] Fix the thing".to_string(),
                 repo_root: std::path::PathBuf::from("/repo"),
                 target_status: None,
+                chain: None,
             }),
             ..App::new()
         };

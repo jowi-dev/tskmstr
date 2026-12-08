@@ -342,6 +342,15 @@ pub trait GhCli {
     /// Edit an existing pull request (`gh pr edit`).
     fn pr_edit(&self, number: u64, req: &PrEditRequest) -> Result<(), GhError>;
 
+    /// Change pull request `number`'s base branch to `base` (`gh pr edit
+    /// <number> --base <base>`), run from the repo root `dir` like
+    /// [`GhCli::pr_list`].
+    ///
+    /// `tm merge` uses it to move a stacked PR off a parent branch whose PR
+    /// already merged (GitHub issue #273). GitHub never moves the base on
+    /// its own while the parent's branch still exists.
+    fn pr_edit_base(&self, dir: &Path, number: u64, base: &str) -> Result<(), GhError>;
+
     /// Post a comment to a pull request (`gh pr comment <number> --body
     /// <text>`).
     ///
@@ -822,6 +831,10 @@ pub struct PrSummary {
     /// to tell a closed PR whose commits landed anyway (merged locally and
     /// pushed) from an abandoned one.
     pub head_ref_oid: String,
+    /// The branch the pull request merges (or merged) into. `tm merge`
+    /// follows a merged parent PR's base to find where its stacked child
+    /// should land (GitHub issue #273, [`crate::work::stack`]).
+    pub base_ref_name: String,
     /// The pull request's lifecycle state.
     pub lifecycle: PrLifecycle,
     /// `gh`'s reported `updatedAt`, an ISO-8601 timestamp. Only used to break
@@ -1211,7 +1224,7 @@ const COMMIT_CHECKS_QUERY: &str = "query($owner: String!, $name: String!, $ref: 
 /// [`GhCli::pr_list_all`]; shared so the flag and [`RawPrListAllEntry`]
 /// deserialization stay in lockstep. Same `merged`-field pitfall as
 /// [`PR_STATE_JSON_FIELDS`] applies here.
-const PR_LIST_ALL_JSON_FIELDS: &str = "number,headRefName,headRefOid,state,updatedAt";
+const PR_LIST_ALL_JSON_FIELDS: &str = "number,headRefName,headRefOid,baseRefName,state,updatedAt";
 
 /// How many PRs [`GhCli::pr_list_all`] asks `gh` for. `gh pr list`
 /// returns only the 30 most recent by default, which made every older
@@ -1786,6 +1799,22 @@ impl GhCli for ShellGhCli {
     fn pr_edit(&self, number: u64, req: &PrEditRequest) -> Result<(), GhError> {
         let output = Command::new("gh")
             .args(pr_edit_args(number, req))
+            .output()
+            .map_err(|err| GhError::Spawn {
+                command: "gh pr edit".to_string(),
+                message: err.to_string(),
+            })?;
+
+        interpret_pr_edit_output(
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stderr),
+        )
+    }
+
+    fn pr_edit_base(&self, dir: &Path, number: u64, base: &str) -> Result<(), GhError> {
+        let output = Command::new("gh")
+            .args(pr_edit_base_args(number, base))
+            .current_dir(dir)
             .output()
             .map_err(|err| GhError::Spawn {
                 command: "gh pr edit".to_string(),
@@ -3464,13 +3493,15 @@ struct RawPrListAllEntry {
     head_ref_name: String,
     #[serde(rename = "headRefOid", default)]
     head_ref_oid: String,
+    #[serde(rename = "baseRefName", default)]
+    base_ref_name: String,
     state: String,
     #[serde(rename = "updatedAt")]
     updated_at: String,
 }
 
 /// Interpret the result of a `gh pr list --state all --json
-/// number,headRefName,headRefOid,state,updatedAt` invocation.
+/// number,headRefName,headRefOid,baseRefName,state,updatedAt` invocation.
 ///
 /// Pure over the exit code and captured stdout/stderr, for the same
 /// testability reasons as [`interpret_pr_view_output`]. `gh` reports `state`
@@ -3491,6 +3522,7 @@ fn interpret_pr_list_all_output(
                         number: entry.number,
                         head_ref_name: entry.head_ref_name,
                         head_ref_oid: entry.head_ref_oid,
+                        base_ref_name: entry.base_ref_name,
                         lifecycle: lifecycle_from_state(&entry.state),
                         updated_at: entry.updated_at,
                     })
@@ -3590,6 +3622,17 @@ fn pr_edit_args(number: u64, req: &PrEditRequest) -> Vec<String> {
         args.push(body.clone());
     }
     args
+}
+
+/// The `gh` arguments for [`GhCli::pr_edit_base`].
+fn pr_edit_base_args(number: u64, base: &str) -> Vec<String> {
+    vec![
+        "pr".to_string(),
+        "edit".to_string(),
+        number.to_string(),
+        "--base".to_string(),
+        base.to_string(),
+    ]
 }
 
 /// Interpret the result of a `gh pr edit ...` invocation.
@@ -4529,6 +4572,8 @@ pub struct FakeGhCli {
     pr_comment_result: RefCell<Result<(), GhError>>,
     pr_create_calls: RefCell<Vec<PrCreateRequest>>,
     pr_edit_calls: RefCell<Vec<(u64, PrEditRequest)>>,
+    pr_edit_base_result: RefCell<Result<(), GhError>>,
+    pr_edit_base_calls: RefCell<Vec<(PathBuf, u64, String)>>,
     pr_comment_calls: RefCell<Vec<(u64, String)>>,
     review_threads_results: RefCell<HashMap<u64, Result<Vec<ReviewThread>, GhError>>>,
     review_threads_calls: RefCell<Vec<u64>>,
@@ -4638,6 +4683,8 @@ impl Default for FakeGhCli {
             pr_comment_result: RefCell::new(Ok(())),
             pr_create_calls: RefCell::new(Vec::new()),
             pr_edit_calls: RefCell::new(Vec::new()),
+            pr_edit_base_result: RefCell::new(Ok(())),
+            pr_edit_base_calls: RefCell::new(Vec::new()),
             pr_comment_calls: RefCell::new(Vec::new()),
             review_threads_results: RefCell::new(HashMap::new()),
             review_threads_calls: RefCell::new(Vec::new()),
@@ -4764,6 +4811,18 @@ impl FakeGhCli {
     /// The `(number, request)` pairs passed to `pr_edit`, in call order.
     pub fn pr_edit_calls(&self) -> Vec<(u64, PrEditRequest)> {
         self.pr_edit_calls.borrow().clone()
+    }
+
+    /// Set the result `pr_edit_base` will return (default `Ok(())`).
+    pub fn with_pr_edit_base_result(self, result: Result<(), GhError>) -> Self {
+        *self.pr_edit_base_result.borrow_mut() = result;
+        self
+    }
+
+    /// The `(dir, number, base)` arguments passed to `pr_edit_base`, in
+    /// call order.
+    pub fn pr_edit_base_calls(&self) -> Vec<(PathBuf, u64, String)> {
+        self.pr_edit_base_calls.borrow().clone()
     }
 
     /// Set the result `pr_comment` will return.
@@ -5358,6 +5417,13 @@ impl GhCli for FakeGhCli {
     fn pr_edit(&self, number: u64, req: &PrEditRequest) -> Result<(), GhError> {
         self.pr_edit_calls.borrow_mut().push((number, req.clone()));
         self.pr_edit_result.borrow().clone()
+    }
+
+    fn pr_edit_base(&self, dir: &Path, number: u64, base: &str) -> Result<(), GhError> {
+        self.pr_edit_base_calls
+            .borrow_mut()
+            .push((dir.to_path_buf(), number, base.to_string()));
+        self.pr_edit_base_result.borrow().clone()
     }
 
     fn pr_comment(&self, number: u64, body: &str) -> Result<(), GhError> {
@@ -6657,6 +6723,30 @@ mod tests {
         );
     }
 
+    /// `tm merge` follows a merged parent's base to find where a stacked
+    /// child should land (GitHub issue #273), so each summary carries it.
+    #[test]
+    fn pr_list_all_carries_each_base_branch() {
+        let stdout = r#"[
+            {"number":1,"headRefName":"gh-1","baseRefName":"main","state":"MERGED","updatedAt":"2026-08-03T00:00:00Z"}
+        ]"#;
+        let prs = interpret_pr_list_all_output(Some(0), stdout, "").unwrap();
+        assert_eq!(prs[0].base_ref_name, "main");
+        assert!(
+            PR_LIST_ALL_JSON_FIELDS
+                .split(',')
+                .any(|f| f == "baseRefName")
+        );
+    }
+
+    #[test]
+    fn pr_edit_base_args_name_the_pr_and_new_base() {
+        assert_eq!(
+            pr_edit_base_args(42, "main"),
+            ["pr", "edit", "42", "--base", "main"]
+        );
+    }
+
     /// `gh pr list` returns only the 30 most recent PRs unless told
     /// otherwise, which hid every older merged PR from kill-safety and the
     /// sweep's `--merged` mark (GitHub issue #253).
@@ -7110,7 +7200,7 @@ mod tests {
     fn pr_list_all_does_not_request_the_merged_field() {
         assert_eq!(
             PR_LIST_ALL_JSON_FIELDS,
-            "number,headRefName,headRefOid,state,updatedAt"
+            "number,headRefName,headRefOid,baseRefName,state,updatedAt"
         );
     }
 

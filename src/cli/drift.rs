@@ -377,6 +377,7 @@ mod tests {
             number,
             head_ref_name: branch.to_string(),
             head_ref_oid: String::new(),
+            base_ref_name: String::new(),
             lifecycle,
             updated_at: "2026-10-01T00:00:00Z".to_string(),
         }

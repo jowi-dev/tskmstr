@@ -69,12 +69,21 @@ fn main() -> ExitCode {
         auto_merge_run,
         queue,
         unqueue,
+        with_parents,
+        no_parents,
     } = command
     {
         if queue || unqueue {
             return run_merge_queue_cmd(&keys, unqueue);
         }
-        return run_merge_cmd(keys, allow_red_base, auto_merge_run);
+        let parents = if with_parents {
+            tskmstr::work::merge::ParentChoice::With
+        } else if no_parents || auto_merge_run.is_some() {
+            tskmstr::work::merge::ParentChoice::Without
+        } else {
+            tskmstr::work::merge::ParentChoice::Ask
+        };
+        return run_merge_cmd(keys, allow_red_base, auto_merge_run, parents);
     }
 
     // `tm review fix <KEY>` is special-cased the same way: it needs a
@@ -2631,11 +2640,22 @@ fn epic_ticket_keys(
 /// row through [`tskmstr::work::auto_merge::finish`].
 ///
 /// With two or more `keys`, runs [`tskmstr::work::merge::run_merge_batch`]
-/// instead and exits with
+/// instead (or [`tskmstr::work::merge::run_planned_merge_batch`] over the
+/// plan the parent offer below already printed) and exits with
 /// [`tskmstr::work::merge::BatchMergeReport::exit_code`] (same three
 /// codes; a failure outranks a hand-back). A single key always takes the
 /// unchanged `run_merge` path.
-fn run_merge_cmd(keys: Vec<String>, allow_red_base: bool, auto_merge_run: Option<i64>) -> ExitCode {
+///
+/// Before either path, `parents` decides whether each PR's open stacked
+/// parents join the merge (GitHub issue #273, see
+/// [`tskmstr::work::merge::resolve_merge_plan`]). Accepted parents can turn
+/// one key into a batch.
+fn run_merge_cmd(
+    keys: Vec<String>,
+    allow_red_base: bool,
+    auto_merge_run: Option<i64>,
+    parents: tskmstr::work::merge::ParentChoice,
+) -> ExitCode {
     if auto_merge_run.is_some() && keys.len() != 1 {
         eprintln!("--auto-merge-run takes exactly one ticket key");
         return ExitCode::FAILURE;
@@ -2706,16 +2726,58 @@ fn run_merge_cmd(keys: Vec<String>, allow_red_base: bool, auto_merge_run: Option
         };
         let mut stdout = std::io::stdout();
 
-        let key = match keys.as_slice() {
-            [key] => key.clone(),
-            _ => {
-                return match tskmstr::work::merge::run_merge_batch(&deps, &keys, &mut stdout) {
-                    Ok(report) => ExitCode::from(report.exit_code()),
-                    Err(err) => {
-                        eprintln!("{err}");
-                        ExitCode::FAILURE
-                    }
-                };
+        // Offer each PR's open stacked parents first (GitHub issue #273).
+        // The automerge sweep's headless run never does: it passes
+        // `ParentChoice::Without`, and its merge still switches a PR off
+        // an already-merged parent's branch.
+        let batch_exit = |result: Result<_, tskmstr::work::merge::MergeError>| match result {
+            Ok(report) => {
+                ExitCode::from(tskmstr::work::merge::BatchMergeReport::exit_code(&report))
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        };
+        let key = if parents == tskmstr::work::merge::ParentChoice::Without {
+            match keys.as_slice() {
+                [key] => key.clone(),
+                _ => {
+                    return batch_exit(tskmstr::work::merge::run_merge_batch(
+                        &deps,
+                        &keys,
+                        &mut stdout,
+                    ));
+                }
+            }
+        } else {
+            let mut ask = ask_merge_parents;
+            let ask: Option<&mut tskmstr::work::merge::ParentPrompt<'_>> =
+                std::io::IsTerminal::is_terminal(&std::io::stdin()).then_some(&mut ask);
+            let steps = match tskmstr::work::merge::resolve_merge_plan(
+                &deps,
+                &keys,
+                parents,
+                ask,
+                &mut stdout,
+            ) {
+                Ok(steps) => steps,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            // The resolved plan is already printed; the batch reuses it
+            // rather than listing PRs and printing it a second time.
+            match steps.as_slice() {
+                [step] => step.key.clone(),
+                _ => {
+                    return batch_exit(tskmstr::work::merge::run_planned_merge_batch(
+                        &deps,
+                        &steps,
+                        &mut stdout,
+                    ));
+                }
             }
         };
 
@@ -2746,6 +2808,20 @@ fn run_merge_cmd(keys: Vec<String>, allow_red_base: bool, auto_merge_run: Option
             }
         }
     })
+}
+
+/// Asks on the terminal whether `tm merge` should also merge `parents`
+/// (GitHub issue #273); `y` or `yes` accepts, anything else declines.
+fn ask_merge_parents(parents: &[tskmstr::work::stack::StackPr]) -> bool {
+    use std::io::Write as _;
+    let noun = if parents.len() == 1 { "it" } else { "them" };
+    print!("Merge {noun} first, so every PR lands on the default branch? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// Exit code for `tm review fix <KEY>` reporting that `vdiff` captured no

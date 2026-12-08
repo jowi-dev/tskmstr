@@ -2666,6 +2666,7 @@ mod tests {
             number,
             head_ref_name: head_ref_name.to_string(),
             head_ref_oid: String::new(),
+            base_ref_name: String::new(),
             lifecycle,
             updated_at: "2026-08-06T00:00:00Z".to_string(),
         }
@@ -7720,6 +7721,7 @@ mod tests {
         let jira = FakeJiraClient::new().with_issue("AX-2", blocked);
         let gh = FakeGhCli::new().with_pr_list_all(Ok(vec![PrSummary {
             head_ref_oid: "aaa111".to_string(),
+            base_ref_name: String::new(),
             ..pr_summary(10, "jowi-dev/ax-410-add-connector", PrLifecycle::Closed)
         }]));
 
@@ -8082,6 +8084,7 @@ mod tests {
             .with_is_ancestor_for("aaa111", "origin/staging", Ok(true));
         let gh = FakeGhCli::new().with_pr_list_all(Ok(vec![PrSummary {
             head_ref_oid: "aaa111".to_string(),
+            base_ref_name: String::new(),
             ..pr_summary(673, "jowi-dev/ax-711-thing", PrLifecycle::Closed)
         }]));
         let run_store = RunStore::open(&tmp.path().join("runs.db")).unwrap();

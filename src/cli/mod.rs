@@ -134,6 +134,17 @@ pub enum Command {
         /// ticket was not queued.
         #[arg(long, conflicts_with = "auto_merge_run")]
         unqueue: bool,
+        /// Also merge each PR's open stacked parent PRs, root first, so the
+        /// whole stack lands on the default branch (GitHub issue #273).
+        /// Without this flag or `--no-parents`, `tm merge` asks when it
+        /// runs in a terminal and leaves the parents out when it does not.
+        #[arg(long, conflicts_with_all = ["no_parents", "auto_merge_run"])]
+        with_parents: bool,
+        /// Never merge a PR's open stacked parents: a stacked PR merges
+        /// into its open parent's branch. A PR whose parent already merged
+        /// still has its base switched first.
+        #[arg(long)]
+        no_parents: bool,
     },
     /// List tickets assigned to you that are ready to pick up, or check
     /// whether a specific ticket is ready.
@@ -2524,6 +2535,7 @@ mod tests {
                 auto_merge_run,
                 queue,
                 unqueue,
+                ..
             }) => {
                 assert_eq!(keys, vec!["proj-20"]);
                 assert!(!allow_red_base);
@@ -2549,6 +2561,33 @@ mod tests {
             }
             other => panic!("expected Merge, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_merge_parent_flags_and_rejects_both() {
+        let cli = Cli::try_parse_from(["tm", "merge", "proj-20", "--with-parents"])
+            .expect("should parse");
+        match cli.command {
+            Some(Command::Merge {
+                with_parents,
+                no_parents,
+                ..
+            }) => assert!(with_parents && !no_parents),
+            other => panic!("expected Merge, got {other:?}"),
+        }
+        let cli =
+            Cli::try_parse_from(["tm", "merge", "proj-20", "--no-parents"]).expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Merge {
+                no_parents: true,
+                ..
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(["tm", "merge", "proj-20", "--with-parents", "--no-parents"])
+                .is_err()
+        );
     }
 
     #[test]

@@ -268,7 +268,7 @@ tm auth status
 | `tm pr create [--title] [--body] [--base] [--auto-ticket]` | Open a PR for the current branch and associate a ticket |
 | `tm pr status [--auto-ticket]` | Report the PR open for the current branch and its associated ticket |
 | `tm pr watch <KEY> [--foreground]` | Poll `<KEY>`'s open PR until its review bots have posted (or the PR merges/closes), detached by default; `--foreground` runs the poll loop in this process |
-| `tm merge <KEY>... [--allow-red-base]` | Rebase, merge, and locally sync `<KEY>`'s open PR (refuses while the base branch's head commit has a failed check unless `--allow-red-base`, fetch, auto-rebase onto its base, agent-assisted conflict resolution if needed, `gh pr merge`, local base fast-forward, worktree/branch cleanup, finishing the ticket's live runs, archive-then-kill of the `tm-<scope>-<key>` tmux session, `status_on_merge`, stale `tm:status/*` label sweep on a closed GitHub issue, then the same for stacked PRs already merged into its branch, then a short headless agent session that archives the merged branch's thatch memories). Several keys merge as a batch sharing one conflict session. Exits `0` (merged), `2` (a conflict session never resolved — rebase left in progress), or `1` (error). See "Merging a ticket's PR" below |
+| `tm merge <KEY>... [--allow-red-base]` | Rebase, merge, and locally sync `<KEY>`'s open PR (refuses while the base branch's head commit has a failed check unless `--allow-red-base`, fetch, auto-rebase onto its base, agent-assisted conflict resolution if needed, `gh pr merge`, local base fast-forward, worktree/branch cleanup, finishing the ticket's live runs, archive-then-kill of the `tm-<scope>-<key>` tmux session, `status_on_merge`, stale `tm:status/*` label sweep on a closed GitHub issue, then the same for stacked PRs already merged into its branch, then a short headless agent session that archives the merged branch's thatch memories). Several keys merge as a batch sharing one conflict session, stacked parents first. A stacked PR whose parent already merged has its base switched to where the parent landed; one stacked on an open parent offers to merge the parent too (`--with-parents` / `--no-parents` answer without asking). Exits `0` (merged), `2` (a conflict session never resolved — rebase left in progress), or `1` (error). See "Merging a ticket's PR" below |
 | `tm merge --queue <KEY>...` / `--unqueue <KEY>...` | Add tickets to, or remove them from, the repo's merge queue instead of merging now. The dispatch tick merges them in order once each is ready, autopilot on or off. See "The merge queue" below |
 | `tm drift [KEY...] [--fix] [--stall-hours <N>]` | List tickets whose tracker status has drifted from what their lane runs and PRs did, across every project the run store has lane runs for: finished work still in To Do, merged PRs whose ticket isn't done, running lanes on a To Do ticket, and in-progress tickets with no live run or open PR for more than `N` hours (default 24). Read-only by default; `--fix` applies each finding's `status_on_*` transition (stalled tickets are never moved), and `KEY...` restricts listing and fixing to those tickets. See "Ticket/run status drift" below |
 | `tm usage` | Print the stored usage snapshots (5-hour / 7-day utilization per agent) with their source, age and reset time — what the usage gate sees. See "Usage snapshots" below |
@@ -2847,6 +2847,14 @@ status (`status_on_merge`, or "merge only" when it's unset). `y`/`Enter`
 confirms; `n`/`Esc`/`q` cancels and leaves everything untouched — every
 other key is inert while the prompt is up.
 
+When the PR is stacked on open parent PRs, the window also asks "Also
+merge parent PR #N (KEY)?" for each one and lists the merge plan: every
+PR in order, with the branch it lands on. `y` merges the parents first,
+root first, then the selected PR, all into the default branch. `o` merges
+only the selected PR, into its parent's branch. The board always runs
+`tm merge --no-parents` with the keys it chose, so the child never stops
+to ask. See "Merging stacked PRs" below.
+
 Confirming runs `tm merge <KEY>` itself, spawned as a detached, watched
 child process — the same launch-and-poll mechanism `w`/`b`/`F` use, so the
 board keeps redrawing and taking input while it runs rather than freezing
@@ -3065,14 +3073,49 @@ rely on this:
   depends on it is skipped too, with pointers to finish both once you `cd`
   out.
 
+### Merging stacked PRs
+
+A stacked PR is opened against another open PR's branch instead of the
+default branch, so it can build on code that has not landed yet. Stacks
+can be several levels deep: C on B on A on `main`. GitHub keeps a PR's
+base as it was opened. When the parent merges, its branch usually stays,
+so GitHub never moves the child's base to `main`. Merging the child then
+lands it on a branch nothing reads.
+
+`tm merge` works out each PR's stack before it merges:
+
+- **Parent already merged.** The PR's base is a dead branch. `tm merge`
+  switches the PR's base (`gh pr edit --base`) to where the parent landed
+  and rebases onto that, without asking. It follows a chain of merged
+  parents down to the first live branch. The default branch (from
+  `origin/HEAD`) and every lane's `base_branch` are never treated as dead,
+  even when some merged PR came from them.
+- **Parent still open.** `tm merge` lists each open parent ("Also merge
+  parent PR #N (KEY)?"), prints the merge plan for each answer, and then
+  asks on the terminal. Yes adds the parents to the merge, root first, so
+  every PR lands on the default branch. No merges the PR into its parent's
+  branch, and the "if no" plan names that branch. `--with-parents` and `--no-parents` answer without asking.
+  Without a terminal and without either flag, the parents are left out.
+  A parent whose PR names no ticket cannot be merged by key, so the offer
+  stops below it.
+- **Batches.** Parents in the same batch merge before their children,
+  whatever order the keys were given in. A child waits while its parent is
+  in the shared conflict session, and is skipped (reported as failed) when
+  its parent does not merge.
+
+The automerge sweep never adds parents: a headless merge cannot ask. It
+still switches a PR off a merged parent's branch.
+
 ### Merging several tickets at once
 
 `tm merge KEY1 KEY2 KEY3` merges a queue of tickets in one invocation. A
 single key always takes the single-ticket flow above, unchanged. With two
 or more keys, tm works in two phases:
 
-1. **Unattended merges.** Tickets are processed strictly in the order
-   given, one at a time; parallel rebases would race on the repo. Each runs
+1. **Unattended merges.** tm first prints the merge plan. Tickets are
+   processed in the order given, one at a time, except that a stacked
+   ticket's parents in the batch move ahead of it (see "Merging stacked
+   PRs"); parallel rebases would race on the repo. Each runs
    stages 1-2 above. A ticket that rebases cleanly, or needs no rebase,
    goes straight through stages 4-7, including stage 4's wait for its own
    checks, before the next ticket starts. A
