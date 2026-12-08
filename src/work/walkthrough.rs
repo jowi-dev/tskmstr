@@ -247,7 +247,9 @@ pub fn launch_walkthrough(
     let command = deps
         .runner
         .interactive_shell_command(&admitted, &model.model, &prompt);
-    let env = [(SESSION_RUN_ID_ENV.to_string(), run_id.to_string())];
+    let env = deps
+        .model_defaults
+        .launch_env([(SESSION_RUN_ID_ENV.to_string(), run_id.to_string())]);
 
     if existing_windows.is_empty() {
         deps.tmux.new_session_with_command(
@@ -430,6 +432,49 @@ mod tests {
             format!("worktree {} for PROJ-1 no longer exists", gone.display())
         );
         assert!(tmux.calls().is_empty());
+    }
+
+    /// GitHub issue #274: the walkthrough session gets `[work.agent_env]`.
+    #[test]
+    fn launch_walkthrough_passes_the_configured_agent_env_to_tmux() {
+        let fx = fixture();
+        lane_run(&fx.store, fx.worktree.path(), Some(PR));
+        let tmux = FakeTmuxOps::new();
+        let agent_env =
+            std::collections::BTreeMap::from([("TMPDIR".to_string(), "/shared/tmp/".to_string())]);
+        let models = crate::config::ModelsConfig::default();
+        let defaults = crate::work::model::ModelDefaults {
+            work_default: None,
+            models: &models,
+            agent_env: &agent_env,
+        };
+        let deps = WalkthroughLaunchDeps {
+            store: &fx.store,
+            tmux: &tmux,
+            runner: &ClaudeRunner,
+            model_defaults: defaults,
+            admission: crate::work::admission::AdmissionDeps::off(),
+        };
+        let req = WalkthroughLaunchRequest {
+            cfg: &fx.cfg,
+            home: &fx.home,
+            identity: test_identity(),
+            key: "PROJ-1",
+        };
+        launch_walkthrough(&deps, &req).unwrap();
+
+        let env = tmux.calls().into_iter().find_map(|call| match call {
+            TmuxCall::NewSessionWithCommand { env, .. }
+            | TmuxCall::NewWindowWithCommand { env, .. } => Some(env),
+            _ => None,
+        });
+        let env = env.expect("an agent window was launched");
+        assert_eq!(
+            env.first(),
+            Some(&("TMPDIR".to_string(), "/shared/tmp/".to_string())),
+            "{env:?}"
+        );
+        assert!(env.iter().any(|(k, _)| k == SESSION_RUN_ID_ENV), "{env:?}");
     }
 
     #[test]

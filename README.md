@@ -1581,6 +1581,37 @@ is just a head start for that install.
   worktrees are created as before.
 - This saves disk, not memory.
 
+### Setting environment variables on agent launches (`[work.agent_env]`)
+
+Agents tm launches inherit tm's own environment. If tm runs inside a nix
+devshell, that includes the devshell's private `TMPDIR`. A tool that puts a
+shared socket in the temp directory, such as thatch's embed daemon, then
+starts one copy per devshell instead of sharing one. Set the variables
+every agent launch should get instead:
+
+```toml
+[work.agent_env]
+TMPDIR = "@system-tmp"
+```
+
+tm applies these to every agent it starts: lane runs (headless and
+interactive), review fix passes and auto-review rounds, audit, create,
+cleanup, walkthrough, coordinator and retro sessions, merge conflict and
+memory sessions, and hibernated agents when they wake.
+
+- `@system-tmp` resolves at launch time to your system temp directory:
+  `getconf DARWIN_USER_TEMP_DIR` on macOS, `/tmp` elsewhere. Any other
+  value starting with `@` is a config error.
+- Keys starting with `TSKMSTR_` are a config error, because tm sets those
+  itself.
+- When a launch sets a variable itself, its own value wins. For example,
+  `[work] build_slots` sets `PATH`, so a configured `PATH` is ignored on
+  those lanes.
+- A repo-local entry overrides the global entry with the same key. The
+  other global entries still apply.
+- The `tm init` setup session runs in your own terminal and does not get
+  these variables.
+
 ### Interactive-session hooks (`tm work hooks install --user`)
 
 `tm work run`'s lane worktrees get tm's telemetry hooks deployed fresh on

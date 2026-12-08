@@ -1008,6 +1008,7 @@ pub fn session(
         admission,
         store,
         ctx.tmux,
+        &ctx.config.agent_env,
         &session_name,
         sessions_dir,
         out,
@@ -1809,6 +1810,7 @@ mod tests {
             manual: crate::config::ManualConfig::default(),
             memory: crate::config::MemoryConfig::default(),
             copy_dirs: Vec::new(),
+            agent_env: BTreeMap::new(),
         }
     }
 

@@ -1313,6 +1313,7 @@ fn run_board(
             walkthrough: config.work.walkthrough,
             work_default_model: config.work.default_model.clone(),
             models: config.models.clone(),
+            agent_env: config.work.agent_env.clone(),
             xdg_data_home,
             idle_hibernate_mins: config.work.idle_hibernate_mins,
             kill_pid: tskmstr::runs::pid::kill_pid,
@@ -3315,6 +3316,9 @@ fn watch_deps(
             .unwrap_or_default(),
         build_slots: config.and_then(|cfg| cfg.work.build_slots),
         build_slot_lock_dir: tskmstr::work::build_slots::root_dir(&home).join("locks"),
+        agent_env: config
+            .map(|cfg| cfg.work.agent_env.clone())
+            .unwrap_or_default(),
         cpu_sampler: std::cell::RefCell::new(tskmstr::runs::cpu::CpuSampler::new()),
         home: std::env::var_os("HOME")
             .map(PathBuf::from)

@@ -210,7 +210,7 @@ pub fn start_defect_session(
         retro.key,
         RETRO_WINDOW_BASE,
         deps.repo_root,
-        &invocation.env_set,
+        &deps.model_defaults.launch_env(invocation.env_set.clone()),
         &command,
     )?;
 
@@ -273,6 +273,7 @@ mod tests {
         tmux: FakeTmuxOps,
         identity: BackendIdentity,
         models: ModelsConfig,
+        agent_env: std::collections::BTreeMap<String, String>,
         retro_cfg: RetroConfig,
         clock: FakeClock,
         state_dir: tempfile::TempDir,
@@ -287,6 +288,7 @@ mod tests {
                     project_key: "PROJ".to_string(),
                 },
                 models: ModelsConfig::UNSET,
+                agent_env: std::collections::BTreeMap::new(),
                 retro_cfg: RetroConfig::default(),
                 clock: FakeClock::at(1_700_000_000),
                 state_dir: tempdir().unwrap(),
@@ -303,6 +305,7 @@ mod tests {
                 model_defaults: crate::work::model::ModelDefaults {
                     work_default: None,
                     models: &self.models,
+                    agent_env: &self.agent_env,
                 },
                 retro_cfg: &self.retro_cfg,
                 clock: &self.clock,
@@ -387,6 +390,27 @@ mod tests {
         assert_eq!(
             ticket_pr_url(&store, "scope-a", "PROJ-7").as_deref(),
             Some("https://github.com/me/proj/pull/2")
+        );
+    }
+
+    /// GitHub issue #274: the retro session gets `[work.agent_env]`.
+    #[test]
+    fn the_session_gets_the_configured_agent_env() {
+        let mut fx = Fixture::new();
+        fx.agent_env =
+            std::collections::BTreeMap::from([("TMPDIR".to_string(), "/shared/tmp/".to_string())]);
+        let mut out = Vec::new();
+
+        start_defect_session(&fx.deps(), &retro(None, None), &mut out).expect("started");
+
+        let env = fx.tmux.calls().into_iter().find_map(|call| match call {
+            TmuxCall::NewSessionWithCommand { env, .. }
+            | TmuxCall::NewWindowWithCommand { env, .. } => Some(env),
+            _ => None,
+        });
+        assert_eq!(
+            env,
+            Some(vec![("TMPDIR".to_string(), "/shared/tmp/".to_string())])
         );
     }
 

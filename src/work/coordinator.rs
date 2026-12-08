@@ -285,7 +285,9 @@ pub fn launch_coordinator(
     let command = deps
         .runner
         .interactive_shell_command(&admitted, &model.model, &prompt);
-    let env = [(SESSION_RUN_ID_ENV.to_string(), run_id.to_string())];
+    let env = deps
+        .model_defaults
+        .launch_env([(SESSION_RUN_ID_ENV.to_string(), run_id.to_string())]);
 
     // Killing a dead coordinator window that was the session's last window
     // took the session with it, so only other windows mean it still exists.
@@ -613,6 +615,50 @@ mod tests {
                     window: COORDINATOR_WINDOW_NAME.to_string(),
                 },
             ]
+        );
+    }
+
+    /// GitHub issue #274: the coordinator session gets `[work.agent_env]`
+    /// ahead of its own run id.
+    #[test]
+    fn launch_passes_the_configured_agent_env_to_tmux() {
+        let fx = fixture();
+        let tmux = FakeTmuxOps::new();
+        let agent_env =
+            std::collections::BTreeMap::from([("TMPDIR".to_string(), "/shared/tmp/".to_string())]);
+        let models = crate::config::ModelsConfig::default();
+        let deps = CoordinatorLaunchDeps {
+            store: &fx.store,
+            tmux: &tmux,
+            runner: &ClaudeRunner,
+            model_defaults: crate::work::model::ModelDefaults {
+                work_default: None,
+                models: &models,
+                agent_env: &agent_env,
+            },
+            admission: crate::work::admission::AdmissionDeps::off(),
+        };
+        let req = CoordinatorLaunchRequest {
+            cfg: &fx.cfg,
+            home: &fx.home,
+            identity: test_identity(),
+            epic: "PROJ-1",
+            children: "PROJ-2  To Do  First part",
+            repo_dir: fx.repo.path(),
+        };
+
+        let outcome = launch_coordinator(&deps, &req).unwrap();
+
+        let env = tmux.calls().into_iter().find_map(|call| match call {
+            TmuxCall::NewSessionWithCommand { env, .. } => Some(env),
+            _ => None,
+        });
+        assert_eq!(
+            env,
+            Some(vec![
+                ("TMPDIR".to_string(), "/shared/tmp/".to_string()),
+                (SESSION_RUN_ID_ENV.to_string(), outcome.run_id.to_string()),
+            ])
         );
     }
 
