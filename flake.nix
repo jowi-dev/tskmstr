@@ -38,7 +38,25 @@
             pkgs.rustfmt
 
             pkgs.gh
+
+            pkgs.sccache
           ];
+
+          # Every tm lane builds in its own worktree with its own target/,
+          # so without a shared cache each lane recompiles the whole
+          # dependency tree. sccache keeps compiled crates in the user's home
+          # directory, and registry crates sit at the same path for every
+          # worktree, so a second worktree gets cache hits for them. The
+          # wrapper is set here only, so `nix build` is unaffected.
+          #
+          # sccache runs compiles in one shared, daemonized server process,
+          # which sits outside every lane's process tree. tm's per-lane
+          # footprint (the MEM column and the recorded peaks that
+          # `[work] memory_budget_gb` admission uses) therefore leaves those
+          # compiles out. If you set `memory_budget_gb`, set it lower to
+          # leave room for the sccache server's compiles. The kernel
+          # memory-pressure gate still sees that memory.
+          RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
         };
       }
     );
