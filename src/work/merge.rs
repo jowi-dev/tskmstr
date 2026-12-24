@@ -83,7 +83,7 @@ use crate::work::review_watch::{Clock, Sleeper};
 use crate::work::session_gc;
 use crate::work::stack::{self, PlanStep, StackChain, StackLookup};
 use crate::work::tmux::{
-    TmuxError, TmuxOps, has_live_window, session_window_names, unique_window_name,
+    TmuxError, TmuxOps, has_live_window_named, session_window_names, unique_window_name,
 };
 
 /// Bound on every `gh` shell-out this flow makes (`gh pr merge`).
@@ -1378,7 +1378,7 @@ fn poll_conflict_session(
         }
 
         let windows = deps.tmux.list_windows()?;
-        if !has_live_window(&windows, target, window) {
+        if !has_live_window_named(&windows, target, window) {
             writeln!(out, "conflict session ended without completing the {op}")?;
             return Ok(ConflictOutcome::HandedBack);
         }
@@ -2196,7 +2196,7 @@ fn poll_batch_conflict_session(
         }
 
         let windows = deps.tmux.list_windows()?;
-        if !has_live_window(&windows, target, window) {
+        if !has_live_window_named(&windows, target, window) {
             writeln!(out, "conflict session ended without completing every {op}")?;
             return Ok(resolved);
         }
@@ -4169,6 +4169,47 @@ mod tests {
         fx
     }
 
+    #[test]
+    fn conflict_window_named_merge_2_is_polled_until_its_rebase_resolves() {
+        // An older `merge` window from an earlier conflict session is still
+        // open, so this session's window opens as `merge-2` (GitHub #292).
+        let mut fx = resolving_conflict_fixture();
+        fx.tmux = FakeTmuxOps::new()
+            .with_current_session_name(Ok(Some("dev".to_string())))
+            .with_list_windows_sequence(vec![
+                Ok(vec![shell_window(), merge_window()]),
+                Ok(vec![shell_window(), merge_window(), dev_window("merge-2")]),
+            ]);
+
+        let (result, out) = run(&fx.deps(), "PROJ-1");
+
+        assert!(matches!(result, Ok(MergeFlowOutcome::Merged)), "{out}");
+        assert_eq!(fx.git.push_force_with_lease_calls().len(), 1);
+        assert_eq!(fx.gh.pr_merge_calls().len(), 1);
+    }
+
+    #[test]
+    fn conflict_session_ends_when_merge_2_closes_despite_an_older_merge_window() {
+        let mut fx = resolving_conflict_fixture();
+        fx.tmux = FakeTmuxOps::new()
+            .with_current_session_name(Ok(Some("dev".to_string())))
+            .with_list_windows_sequence(vec![
+                Ok(vec![shell_window(), merge_window()]),
+                // `merge-2` has closed; only the older `merge` window remains.
+                Ok(vec![shell_window(), merge_window()]),
+            ]);
+
+        let (result, out) = run(&fx.deps(), "PROJ-1");
+
+        assert!(
+            matches!(result, Ok(MergeFlowOutcome::ConflictsHandedBack)),
+            "{out}"
+        );
+        assert!(out.contains("conflict session ended"), "{out}");
+        assert!(fx.git.push_force_with_lease_calls().is_empty());
+        assert!(fx.gh.pr_merge_calls().is_empty());
+    }
+
     /// A [`Sleeper`] that, on every poll tick, records the status of every
     /// `merge-conflict` row (so a test can see the row while the session is
     /// open) and, like an adopting session would, writes a session marker
@@ -6002,6 +6043,54 @@ mod tests {
         assert!(report.merged.is_empty());
         assert_eq!(report.handed_back, keys(2));
         assert!(fx.gh.pr_merge_calls().is_empty());
+        assert!(out.contains("conflict session ended"), "{out}");
+    }
+
+    /// A live window named `name` in tmux session `dev`.
+    fn dev_window(name: &str) -> TmuxWindow {
+        TmuxWindow {
+            session: "dev".to_string(),
+            name: name.to_string(),
+            dead: false,
+        }
+    }
+
+    #[test]
+    fn batch_conflict_window_named_merge_2_is_polled_until_its_rebases_resolve() {
+        // An older `merge` window from an earlier conflict session is still
+        // open, so this session's window opens as `merge-2` (GitHub #292).
+        let mut fx = batch_fixture(&[BatchTicket::Conflict { resolves: true }; 2]);
+        fx.tmux = FakeTmuxOps::new()
+            .with_current_session_name(Ok(Some("dev".to_string())))
+            .with_list_windows_sequence(vec![
+                Ok(vec![shell_window(), merge_window()]),
+                Ok(vec![shell_window(), merge_window(), dev_window("merge-2")]),
+            ]);
+
+        let (result, out) = run_batch(&fx.deps(), &keys(2));
+
+        let report = result.expect("batch should succeed");
+        assert_eq!(report.merged, keys(2), "{out}");
+        assert!(report.handed_back.is_empty(), "{out}");
+        assert!(!out.contains("conflict session ended"), "{out}");
+    }
+
+    #[test]
+    fn batch_conflict_session_ends_when_merge_2_closes_despite_an_older_merge_window() {
+        let mut fx = batch_fixture(&[BatchTicket::Conflict { resolves: false }; 2]);
+        fx.tmux = FakeTmuxOps::new()
+            .with_current_session_name(Ok(Some("dev".to_string())))
+            .with_list_windows_sequence(vec![
+                Ok(vec![shell_window(), merge_window()]),
+                // `merge-2` has closed; only the older `merge` window remains.
+                Ok(vec![shell_window(), merge_window()]),
+            ]);
+
+        let (result, out) = run_batch(&fx.deps(), &keys(2));
+
+        let report = result.expect("batch should succeed");
+        assert!(report.merged.is_empty(), "{out}");
+        assert_eq!(report.handed_back, keys(2));
         assert!(out.contains("conflict session ended"), "{out}");
     }
 

@@ -354,6 +354,19 @@ pub fn has_live_window(windows: &[TmuxWindow], session: &str, window_name: &str)
     })
 }
 
+/// Whether `windows` (a [`TmuxOps::list_windows`] snapshot) holds a live
+/// window named exactly `window_name` in session `session`.
+///
+/// The liveness check for a poller that watches one window it opened, such
+/// as a `tm merge` conflict session. Unlike [`has_live_window`], a repeat
+/// window does not match its action: a poller watching `merge-2` must not
+/// treat an older `merge` window as its own, and must still find `merge-2`.
+pub fn has_live_window_named(windows: &[TmuxWindow], session: &str, window_name: &str) -> bool {
+    windows
+        .iter()
+        .any(|window| window.session == session && window.name == window_name && !window.dead)
+}
+
 /// Every window name in session `session`, in [`TmuxOps::list_windows`]
 /// order — the input [`unique_window_name`] resolves a new action window's
 /// name against, and, because a session always has at least one window, also
@@ -1829,6 +1842,33 @@ mod tests {
             dead: false,
         }];
         assert!(has_live_window(&windows, "tm-proj-1", "fix"));
+    }
+
+    #[test]
+    fn has_live_window_named_matches_only_the_exact_window_name() {
+        // A poller watching `merge-2` must not be kept alive by an older
+        // `merge` window, and must see `merge-2` itself (GitHub #292).
+        let windows = vec![TmuxWindow {
+            session: "tm-proj-1".to_string(),
+            name: "merge".to_string(),
+            dead: false,
+        }];
+        assert!(has_live_window_named(&windows, "tm-proj-1", "merge"));
+        assert!(!has_live_window_named(&windows, "tm-proj-1", "merge-2"));
+
+        let windows = vec![TmuxWindow {
+            session: "tm-proj-1".to_string(),
+            name: "merge-2".to_string(),
+            dead: false,
+        }];
+        assert!(has_live_window_named(&windows, "tm-proj-1", "merge-2"));
+        assert!(!has_live_window_named(&windows, "tm-proj-1", "merge"));
+    }
+
+    #[test]
+    fn has_live_window_named_ignores_dead_windows_and_other_sessions() {
+        assert!(!has_live_window_named(&windows(), "tm-proj-1", "fix"));
+        assert!(!has_live_window_named(&windows(), "tm-proj-2", "audit"));
     }
 
     #[test]
