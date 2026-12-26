@@ -335,6 +335,12 @@ agree with. Stalled tickets are listed but never moved. The full drift
 matrix (every hook, every bypass path) is in
 `docs/plans/gh-80-status-drift.md`.
 
+A lane run that is still live after its PR merged is listed as `PR merged,
+lane run still live`, even when the merge closed the ticket. `--fix` does
+not touch it. The dispatcher finishes such runs on its next tick (see
+"Autopilot dispatcher"); with the dispatcher off, end the run with `tm runs finish
+<id> --status done`.
+
 ## Usage snapshots (`tm usage`)
 
 The usage gate reads each agent's latest 5-hour and 7-day utilization from

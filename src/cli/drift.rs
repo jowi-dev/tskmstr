@@ -106,7 +106,7 @@ pub fn suggested_target(drift: Drift, config: &Config) -> Option<String> {
         Drift::MergedNotDone => (&config.status_on_merge, "Done"),
         Drift::FinishedStillNew => (&config.status_on_pr, "In Review"),
         Drift::RunningStillNew => (&config.status_on_run_start, "In Progress"),
-        Drift::Stalled | Drift::Blocked => return None,
+        Drift::Stalled | Drift::Blocked | Drift::MergedRunLive => return None,
     };
     Some(configured.clone().unwrap_or_else(|| fallback.to_string()))
 }
@@ -139,6 +139,7 @@ pub fn collect(
     let accept = |token: &str| project.provider.is_ticket_key(token);
 
     let mut drifted = Vec::new();
+    let searched: Vec<String> = issues.iter().map(|issue| issue.key.clone()).collect();
     for issue in issues {
         let run = store.latest_run_for_ticket_kind(Some(&scope), &issue.key, Some("lane"))?;
         let pr = if find_pr_for_ticket(&open_prs, &issue.key, &accept).is_some() {
@@ -156,6 +157,69 @@ pub fn collect(
             drifted.push(DriftedTicket {
                 key: issue.key,
                 status: issue.fields.status.name,
+                drift,
+                run: input.run,
+                pr,
+                target: suggested_target(drift, project.config),
+            });
+        }
+    }
+    drifted.extend(closed_tickets_with_live_merged_runs(
+        project, store, &scope, &searched, &all_prs,
+    )?);
+    Ok(drifted)
+}
+
+/// [`Drift::MergedRunLive`] findings for tickets the open-ticket search did
+/// not return (`searched`), found from the run store instead. A GitHub
+/// closing keyword closes the issue when its PR merges, so a lane run left
+/// live by a merge on GitHub sits on a closed ticket (GitHub issue #283).
+/// Only a ticket whose latest lane run is live and whose PR in `prs` is
+/// merged costs a provider lookup, for its status. A ticket the provider
+/// cannot read is reported with status `unknown`.
+fn closed_tickets_with_live_merged_runs(
+    project: &DriftProject,
+    store: &RunStore,
+    scope: &str,
+    searched: &[String],
+    prs: &[PrSummary],
+) -> Result<Vec<DriftedTicket>, DriftError> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut drifted = Vec::new();
+    // Newest first, so the first lane run seen per ticket is its latest.
+    for run in store.all_runs()? {
+        if run.kind != "lane" || run.scope != scope || seen.contains(&run.ticket) {
+            continue;
+        }
+        seen.push(run.ticket.clone());
+        let live = matches!(
+            run.status,
+            RunStatus::Queued | RunStatus::Running | RunStatus::Hibernated
+        );
+        if !live || searched.contains(&run.ticket) {
+            continue;
+        }
+        let pr = run_pr_lifecycle(&run, prs);
+        if pr != Some(PrLifecycle::Merged) {
+            continue;
+        }
+        let (status, category) = match project.provider.get_issue(&run.ticket) {
+            Ok(issue) => (
+                issue.fields.status.name,
+                TicketCategory::from_key(&issue.fields.status.status_category.key),
+            ),
+            Err(_) => ("unknown".to_string(), TicketCategory::Done),
+        };
+        let input = DriftInput {
+            category,
+            run: Some(run.status),
+            run_age_hours: Some(run.age_secs / 3600),
+            pr,
+        };
+        if let Some(drift) = detect_drift(&input, i64::MAX) {
+            drifted.push(DriftedTicket {
+                key: run.ticket,
+                status,
                 drift,
                 run: input.run,
                 pr,
@@ -506,6 +570,67 @@ mod tests {
         assert_eq!(drifted[0].drift, Drift::MergedNotDone);
         assert_eq!(drifted[0].pr, Some(PrLifecycle::Merged));
         assert_eq!(drifted[0].target, Some("Shipped".to_string()));
+    }
+
+    #[test]
+    fn collect_flags_a_live_lane_run_whose_pr_merged_on_an_open_ticket() {
+        let config = config();
+        let jira = FakeJiraClient::new().with_search_result(search(vec![issue(
+            "PROJ-6",
+            "In Review",
+            "indeterminate",
+        )]));
+        let gh = FakeGhCli::new()
+            .with_pr_list(Ok(vec![]))
+            .with_pr_list_all(Ok(vec![summary(11, "me/proj-6", PrLifecycle::Merged)]));
+        let (_dir, store) = store();
+        lane_run(&store, "PROJ-6", "me/proj-6", RunStatus::Running);
+
+        let drifted = collect(&project(&config, &jira), &gh, &store, 24).unwrap();
+
+        assert_eq!(drifted.len(), 1);
+        assert_eq!(drifted[0].drift, Drift::MergedRunLive);
+        assert_eq!(drifted[0].run, Some(RunStatus::Running));
+        assert_eq!(drifted[0].target, None);
+    }
+
+    #[test]
+    fn collect_flags_a_live_lane_run_whose_closed_ticket_the_merge_closed() {
+        // A GitHub closing keyword closes the issue on merge, so the open
+        // ticket search never returns it; the live run still has to show.
+        let config = config();
+        let jira = FakeJiraClient::new()
+            .with_search_result(search(vec![]))
+            .with_issue("PROJ-7", issue("PROJ-7", "Done", "done"));
+        let gh = FakeGhCli::new()
+            .with_pr_list(Ok(vec![]))
+            .with_pr_list_all(Ok(vec![summary(12, "me/proj-7", PrLifecycle::Merged)]));
+        let (_dir, store) = store();
+        lane_run(&store, "PROJ-7", "me/proj-7", RunStatus::Running);
+
+        let drifted = collect(&project(&config, &jira), &gh, &store, 24).unwrap();
+
+        assert_eq!(drifted.len(), 1);
+        assert_eq!(drifted[0].key, "PROJ-7");
+        assert_eq!(drifted[0].status, "Done");
+        assert_eq!(drifted[0].drift, Drift::MergedRunLive);
+    }
+
+    #[test]
+    fn collect_ignores_a_live_lane_run_on_a_closed_ticket_whose_pr_is_open() {
+        let config = config();
+        let jira = FakeJiraClient::new()
+            .with_search_result(search(vec![]))
+            .with_issue("PROJ-8", issue("PROJ-8", "Done", "done"));
+        let gh = FakeGhCli::new()
+            .with_pr_list(Ok(vec![]))
+            .with_pr_list_all(Ok(vec![summary(13, "me/proj-8", PrLifecycle::Open)]));
+        let (_dir, store) = store();
+        lane_run(&store, "PROJ-8", "me/proj-8", RunStatus::Running);
+
+        let drifted = collect(&project(&config, &jira), &gh, &store, 24).unwrap();
+
+        assert!(drifted.is_empty(), "{drifted:?}");
     }
 
     #[test]
