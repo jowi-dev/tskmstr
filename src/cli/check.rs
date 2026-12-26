@@ -2268,6 +2268,18 @@ mod tests {
                     suggested_default: Some(DefaultValue::Str("In Progress")),
                 },
                 DriftFinding::MissingConfigKey {
+                    key: "status_on_create".to_string(),
+                    since_schema_version: 2,
+                    severity: KeySeverity::Recommended,
+                    suggested_default: Some(DefaultValue::Str("To Do")),
+                },
+                DriftFinding::MissingConfigKey {
+                    key: "status_on_merge".to_string(),
+                    since_schema_version: 2,
+                    severity: KeySeverity::Recommended,
+                    suggested_default: Some(DefaultValue::Str("Done")),
+                },
+                DriftFinding::MissingConfigKey {
                     key: "ready.require_audit".to_string(),
                     since_schema_version: 2,
                     severity: KeySeverity::Recommended,

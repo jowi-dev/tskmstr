@@ -1049,7 +1049,7 @@ mod tests {
             run_update(&ctx, false, &mut prompter, &mut out).expect("update should succeed");
 
         assert_eq!(read_repo_config(&env), GITHUB_CONFIG, "nothing written");
-        assert_eq!(remaining.len(), 3, "every key remains: {remaining:?}");
+        assert_eq!(remaining.len(), 5, "every key remains: {remaining:?}");
         assert!(
             !check::has_drift(&remaining),
             "recommended keys are advisory: {remaining:?}"
