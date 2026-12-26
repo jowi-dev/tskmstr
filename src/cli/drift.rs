@@ -573,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_flags_a_live_lane_run_whose_pr_merged_on_an_open_ticket() {
+    fn collect_suggests_status_on_merge_for_an_open_ticket_with_a_live_merged_run() {
         let config = config();
         let jira = FakeJiraClient::new().with_search_result(search(vec![issue(
             "PROJ-6",
@@ -589,9 +589,9 @@ mod tests {
         let drifted = collect(&project(&config, &jira), &gh, &store, 24).unwrap();
 
         assert_eq!(drifted.len(), 1);
-        assert_eq!(drifted[0].drift, Drift::MergedRunLive);
+        assert_eq!(drifted[0].drift, Drift::MergedNotDone);
         assert_eq!(drifted[0].run, Some(RunStatus::Running));
-        assert_eq!(drifted[0].target, None);
+        assert_eq!(drifted[0].target, Some("Done".to_string()));
     }
 
     #[test]

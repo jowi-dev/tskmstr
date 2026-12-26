@@ -55,15 +55,16 @@ pub struct DriftInput {
 /// A way a ticket's tracker status disagrees with its runs and PR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drift {
-    /// The ticket's PR merged while its latest lane run is still live
-    /// (queued, running, or hibernated). Only `tm merge` finishes a
-    /// ticket's runs; the dispatcher's closed-PR sweep
-    /// ([`crate::work::closed_lanes`], GitHub issue #283) catches a merge
-    /// made anywhere else, so this finding means the dispatcher is off or
-    /// has not ticked yet. Reported whatever the ticket's category, since a
-    /// GitHub closing keyword moves the ticket to done on merge. No
-    /// suggested transition: the fix is `tm runs finish`, not a status
-    /// move.
+    /// The ticket is in a done-category status and its PR merged, but its
+    /// latest lane run is still live (queued, running, or hibernated).
+    /// Only `tm merge` finishes a ticket's runs; the dispatcher's
+    /// closed-PR sweep ([`crate::work::closed_lanes`], GitHub issue #283)
+    /// catches a merge made anywhere else, so this finding means the
+    /// dispatcher is off or has not ticked yet. A GitHub closing keyword
+    /// moves the ticket to done on merge, which is why this shows up on
+    /// done tickets. An open ticket in the same state reports
+    /// [`Drift::MergedNotDone`]. No suggested transition: the fix is
+    /// `tm runs finish`, not a status move.
     MergedRunLive,
     /// The ticket's PR merged but the ticket is not in a done-category
     /// status. Suggested fix: `status_on_merge`.
@@ -107,20 +108,19 @@ impl Drift {
 ///
 /// Rules are checked in severity order, so a ticket matching several
 /// reports the one whose fix moves it furthest: a merged PR beats a
-/// finished run, which beats a running one. A live lane run on a merged PR
-/// ([`Drift::MergedRunLive`]) comes first and is the only finding a
-/// done-category ticket can have. `stall_hours` is the threshold for [`Drift::Stalled`] and
+/// finished run, which beats a running one. The only finding a
+/// done-category ticket can have is [`Drift::MergedRunLive`]. An open
+/// ticket with a live lane run on a merged PR reports
+/// [`Drift::MergedNotDone`] instead, because that finding carries the
+/// status move `tm drift --fix` applies. `stall_hours` is the threshold for [`Drift::Stalled`] and
 /// [`Drift::Blocked`]; a ticket with no runs at all has no age and is never
 /// reported stalled.
 pub fn detect_drift(input: &DriftInput, stall_hours: i64) -> Option<Drift> {
     use RunStatus as R;
 
     let live = matches!(input.run, Some(R::Queued | R::Running | R::Hibernated));
-    if live && input.pr == Some(PrLifecycle::Merged) {
-        return Some(Drift::MergedRunLive);
-    }
     if input.category == TicketCategory::Done {
-        return None;
+        return (live && input.pr == Some(PrLifecycle::Merged)).then_some(Drift::MergedRunLive);
     }
     if input.pr == Some(PrLifecycle::Merged) {
         return Some(Drift::MergedNotDone);
@@ -302,17 +302,31 @@ mod tests {
     }
 
     #[test]
-    fn live_run_with_merged_pr_is_merged_run_live_whatever_the_category() {
-        for category in [
-            TicketCategory::New,
-            TicketCategory::InProgress,
-            TicketCategory::Done,
-        ] {
+    fn live_run_with_merged_pr_on_a_done_ticket_is_merged_run_live() {
+        for status in [RunStatus::Running, RunStatus::Queued, RunStatus::Hibernated] {
+            let i = input(
+                TicketCategory::Done,
+                Some(status),
+                Some(PrLifecycle::Merged),
+            );
+            assert_eq!(
+                detect_drift(&i, 24),
+                Some(Drift::MergedRunLive),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_run_with_merged_pr_on_an_open_ticket_is_merged_not_done() {
+        // `--fix` can apply the status move, so it outranks the live run,
+        // which the listing still shows in its run column.
+        for category in [TicketCategory::New, TicketCategory::InProgress] {
             for status in [RunStatus::Running, RunStatus::Queued, RunStatus::Hibernated] {
                 let i = input(category, Some(status), Some(PrLifecycle::Merged));
                 assert_eq!(
                     detect_drift(&i, 24),
-                    Some(Drift::MergedRunLive),
+                    Some(Drift::MergedNotDone),
                     "{category:?} {status:?}"
                 );
             }
