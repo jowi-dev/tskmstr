@@ -552,9 +552,11 @@ stage, oldest first within it:
 The review, merge, and not-started stages need tracker and PR state and
 light up once the per-repo poller lands (ADR-0009 slice 3); until then the
 overview is built from the run db alone. Above the queue, one line per
-project counts its rows by stage. Only projects still in flight are shown:
-one with a live run, or a run that ended in the last 7 days, so a repo you
-stopped working in drops out on its own.
+project counts its rows by stage. Only tickets still in flight are shown:
+one with a live run, or a run that ended in the last 7 days, so a ticket or
+repo you stopped working on drops out on its own. A refresh reads only
+those tickets' runs, so it stays fast however much history the run db
+holds.
 
 The top line is a system header (GitHub issue #86) that answers "can I
 launch another lane":

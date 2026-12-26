@@ -1790,8 +1790,10 @@ fn load_runs(deps: &WatchDeps) -> Vec<Msg> {
 
 /// Run `Cmd::LoadOverview`: join the run store into
 /// [`crate::runs::overview::OverviewRow`]s, one per `(scope, ticket)`, for
-/// the scopes still in flight (see
-/// [`crate::runs::overview::active_scope_runs`]).
+/// the tickets still in flight (see
+/// [`crate::runs::RunStore::active_overview_runs`]). Older runs are never
+/// read, so a refresh costs the same however much history the store holds
+/// (GitHub issue #291).
 ///
 /// Runs-only for now (GitHub issue #83): the tracker signals are empty, so
 /// no row reaches a PR stage or Not started until the per-repo poller
@@ -1804,9 +1806,11 @@ fn load_runs(deps: &WatchDeps) -> Vec<Msg> {
 /// `thatch` on `PATH` no run is flagged.
 fn load_overview(deps: &WatchDeps) -> Vec<Msg> {
     use crate::runs::overview;
-    match deps.store.overview_runs() {
-        Ok(runs) => {
-            let mut runs = overview::active_scope_runs(&runs, overview::ACTIVE_SCOPE_WINDOW_SECS);
+    match deps
+        .store
+        .active_overview_runs(overview::ACTIVE_SCOPE_WINDOW_SECS)
+    {
+        Ok(mut runs) => {
             flag_runs_awaiting_reply(deps.thatch.as_ref(), &mut runs);
             vec![Msg::OverviewLoaded(overview::join_rows(
                 &runs,
@@ -5663,6 +5667,49 @@ mod tests {
                     crate::runs::overview::TicketKey::new("github:a/b", "GH-1")
                 );
                 assert_eq!(rows[0].stage, crate::runs::overview::Stage::Running);
+            }
+            other => panic!("expected OverviewLoaded, got {other:?}"),
+        }
+    }
+
+    /// GitHub issue #291: a ticket idle past the active window drops out
+    /// even while another ticket in the same repo is running, so the
+    /// refresh never reads its runs.
+    #[test]
+    fn execute_watch_load_overview_drops_an_idle_ticket_in_an_active_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::runs::RunStore::open(&dir.path().join("runs.db")).unwrap();
+        let stale = store
+            .start_run(&crate::runs::StartRun {
+                scope: "github:a/b".to_string(),
+                ..start_params("GH-1")
+            })
+            .unwrap();
+        store
+            .finish_run(
+                stale,
+                &crate::runs::FinishRun {
+                    status: crate::runs::RunStatus::Failed,
+                    ..crate::runs::FinishRun::default()
+                },
+            )
+            .unwrap();
+        store.backdate_end_for_tests(stale, 30);
+        store
+            .start_run(&crate::runs::StartRun {
+                scope: "github:a/b".to_string(),
+                ..start_params("GH-2")
+            })
+            .unwrap();
+
+        let msgs = execute_watch(&watch_deps(store), Cmd::LoadOverview);
+        match msgs.as_slice() {
+            [Msg::OverviewLoaded(rows)] => {
+                let keys: Vec<_> = rows.iter().map(|row| row.key.clone()).collect();
+                assert_eq!(
+                    keys,
+                    vec![crate::runs::overview::TicketKey::new("github:a/b", "GH-2")]
+                );
             }
             other => panic!("expected OverviewLoaded, got {other:?}"),
         }
