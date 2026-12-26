@@ -3055,7 +3055,8 @@ fn run_runs(
     by_retro: bool,
     cmd: Option<RunsCmd>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let store = tskmstr::runs::RunStore::open(&resolve_run_db_path())?;
+    let db_path = resolve_run_db_path();
+    let store = tskmstr::runs::RunStore::open(&db_path)?;
     let mut stdout = std::io::stdout();
     // Same lenient stance as `resolve_run_db_path`: ticket-keyed lookups
     // scope to the invoking repo when its config loads (GitHub issue #10),
@@ -3252,7 +3253,7 @@ fn run_runs(
             tskmstr::cli::runs::register(&store, scope, &sessions_dir, &session_env, &kind, &key);
         }
         Some(RunsCmd::Watch) => {
-            tskmstr::tui::event::run_watch(watch_deps(store, full_config.as_ref()))?;
+            tskmstr::tui::event::run_watch(watch_deps(store, db_path, full_config.as_ref()))?;
         }
         Some(RunsCmd::Logs {
             ticket_or_id,
@@ -3302,9 +3303,12 @@ fn run_runs(
 /// requires config to load via [`config::load`]).
 /// The local-only dependencies shared by `tm runs watch` and `tm overview`.
 /// `config` is the invoking repo's config when it loads; both views stay
-/// usable without one, like the rest of `tm runs`.
+/// usable without one, like the rest of `tm runs`. `db_path` is where
+/// `store` lives: the overview's load thread opens its own connection there
+/// (GitHub issue #291).
 fn watch_deps(
     store: tskmstr::runs::RunStore,
+    db_path: PathBuf,
     config: Option<&Config>,
 ) -> tskmstr::tui::event::WatchDeps {
     let home = std::env::var_os("HOME")
@@ -3334,24 +3338,46 @@ fn watch_deps(
         home: std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("~")),
-        repo_roots: tskmstr::tui::event::RepoRootCache::new(Box::new(|worktree| {
-            use tskmstr::work::git::GitOps;
-            worktree
-                .is_dir()
-                .then(|| {
-                    tskmstr::work::git::ShellGitOps::new()
-                        .repo_root(worktree)
-                        .ok()
-                })
-                .flatten()
-        })),
+        repo_roots: repo_root_cache(),
         autopilot: autopilot_deps(config, Vec::new()),
         admission: owned_admission(config, agent_runner_or_default(config)),
-        thatch: Box::new(tskmstr::work::thatch_chat::CachedThatchRunner::new(
-            Box::new(tskmstr::work::thatch_chat::ShellThatchRunner),
-            tskmstr::work::thatch_chat::CHAT_CACHE_TTL,
+        thatch: chat_reader(),
+        overview_loader: Some(tskmstr::tui::overview_loader::OverviewLoader::spawn(
+            Box::new(move || {
+                Ok(tskmstr::tui::overview_loader::OverviewSource {
+                    store: tskmstr::runs::RunStore::open(&db_path)
+                        .map_err(|err| err.to_string())?,
+                    thatch: chat_reader(),
+                    repo_roots: repo_root_cache(),
+                })
+            }),
         )),
     }
+}
+
+/// The watch views' worktree-to-repo-root lookup: `git rev-parse` in the
+/// worktree, memoised, or `None` once the worktree is gone.
+fn repo_root_cache() -> tskmstr::tui::event::RepoRootCache {
+    tskmstr::tui::event::RepoRootCache::new(Box::new(|worktree| {
+        use tskmstr::work::git::GitOps;
+        worktree
+            .is_dir()
+            .then(|| {
+                tskmstr::work::git::ShellGitOps::new()
+                    .repo_root(worktree)
+                    .ok()
+            })
+            .flatten()
+    }))
+}
+
+/// The watch views' `thatch` runner for reading lane chat, with read
+/// results cached for [`tskmstr::work::thatch_chat::CHAT_CACHE_TTL`].
+fn chat_reader() -> Box<dyn tskmstr::work::thatch_chat::ThatchRunner> {
+    Box::new(tskmstr::work::thatch_chat::CachedThatchRunner::new(
+        Box::new(tskmstr::work::thatch_chat::ShellThatchRunner),
+        tskmstr::work::thatch_chat::CHAT_CACHE_TTL,
+    ))
 }
 
 /// The production [`tskmstr::work::autopilot::ScopeTicker`] (GitHub issue
@@ -3591,9 +3617,10 @@ fn autopilot_deps(
 
 /// `tm overview`: the cross-project attention queue (GitHub issue #83).
 fn run_overview() -> Result<(), Box<dyn std::error::Error>> {
-    let store = tskmstr::runs::RunStore::open(&resolve_run_db_path())?;
+    let db_path = resolve_run_db_path();
+    let store = tskmstr::runs::RunStore::open(&db_path)?;
     let config = config::load(&default_config_paths()).ok();
-    tskmstr::tui::event::run_overview(watch_deps(store, config.as_ref()))?;
+    tskmstr::tui::event::run_overview(watch_deps(store, db_path, config.as_ref()))?;
     Ok(())
 }
 
