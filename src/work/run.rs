@@ -2726,6 +2726,7 @@ mod tests {
             memory: crate::config::MemoryConfig::default(),
             copy_dirs: Vec::new(),
             agent_env: BTreeMap::new(),
+            worktree_env: Default::default(),
         }
     }
 

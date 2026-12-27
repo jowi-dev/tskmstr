@@ -623,6 +623,18 @@ pub struct RawWorkConfig {
     /// other `@` value are rejected. Unset leaves the agent environment as
     /// tm's own. See [`crate::work::agent_env`].
     pub agent_env: Option<BTreeMap<String, String>>,
+    /// Per-worktree environment variables tm writes into each worktree it
+    /// creates (GitHub issue #288), as a `[work.worktree_env]` table of
+    /// variable name to template, e.g.
+    /// `AXIOM_TEST_DATABASE_NAME = "axiom_test_{worktree_hash}"`. The
+    /// templates may use `{worktree_hash}` and `{worktree_name}`. Repo
+    /// entries override global entries key by key. Unset provisions
+    /// worktrees exactly as before. See [`crate::work::worktree_env`].
+    pub worktree_env: Option<BTreeMap<String, String>>,
+    /// The file, relative to the worktree root, that
+    /// [`RawWorkConfig::worktree_env`] is written to. Defaults to
+    /// `.env.local.override`. May not leave the worktree.
+    pub worktree_env_file: Option<String>,
 }
 
 /// Raw, partially-specified `[work.audit]` subsection as parsed directly from
@@ -1510,6 +1522,11 @@ pub struct WorkConfig {
     /// with sentinels not yet resolved. Empty when unset in both global and
     /// repo config.
     pub agent_env: BTreeMap<String, String>,
+    /// See [`RawWorkConfig::worktree_env`] and
+    /// [`RawWorkConfig::worktree_env_file`]: the merged, validated
+    /// templates and the file they go in. No variables when unset in both
+    /// global and repo config.
+    pub worktree_env: crate::work::worktree_env::WorktreeEnv,
 }
 
 /// Validated memory-admission settings from [`RawWorkConfig::memory_budget_gb`],
@@ -2103,6 +2120,26 @@ pub enum ConfigError {
         key: String,
         /// Why it was rejected.
         reason: crate::work::agent_env::InvalidEntry,
+    },
+
+    /// A `[work.worktree_env]` entry had a key a shell cannot export or a
+    /// template with an unknown placeholder.
+    #[error("invalid [work.worktree_env] entry `{key}`: {reason}")]
+    InvalidWorktreeEnv {
+        /// The offending key.
+        key: String,
+        /// Why it was rejected.
+        reason: crate::work::worktree_env::InvalidEntry,
+    },
+
+    /// `[work] worktree_env_file` was empty, absolute, or climbed out of
+    /// the worktree with `..`.
+    #[error(
+        "invalid [work] worktree_env_file `{value}`; expected a relative path inside the worktree"
+    )]
+    InvalidWorktreeEnvFile {
+        /// The offending value.
+        value: String,
     },
 
     /// `[work] memory_budget_gb` or `lane_memory_estimate_gb` was not a
@@ -3065,6 +3102,29 @@ fn merge_work(
             }
         })?;
     }
+    let mut worktree_env_vars = global.worktree_env.unwrap_or_default();
+    worktree_env_vars.extend(repo.worktree_env.unwrap_or_default());
+    for (key, template) in &worktree_env_vars {
+        crate::work::worktree_env::validate(key, template).map_err(|reason| {
+            ConfigError::InvalidWorktreeEnv {
+                key: key.clone(),
+                reason,
+            }
+        })?;
+    }
+    let worktree_env_file = repo
+        .worktree_env_file
+        .or(global.worktree_env_file)
+        .unwrap_or_else(|| crate::work::worktree_env::DEFAULT_FILE.to_string());
+    if !crate::work::copy_dirs::is_contained_relative_path(&worktree_env_file) {
+        return Err(ConfigError::InvalidWorktreeEnvFile {
+            value: worktree_env_file,
+        });
+    }
+    let worktree_env = crate::work::worktree_env::WorktreeEnv {
+        file: worktree_env_file,
+        vars: worktree_env_vars,
+    };
     let worktree_root = repo.worktree_root.or(global.worktree_root);
     let default_model = repo.default_model.or(global.default_model);
     let default_max_turns = repo.default_max_turns.or(global.default_max_turns);
@@ -3169,6 +3229,7 @@ fn merge_work(
         memory,
         copy_dirs,
         agent_env,
+        worktree_env,
     })
 }
 
@@ -6189,6 +6250,8 @@ mod tests {
             admission_wait_mins: None,
             copy_dirs: None,
             agent_env: None,
+            worktree_env: None,
+            worktree_env_file: None,
         };
         let repo = RawWorkConfig {
             build_slots: None,
@@ -6215,6 +6278,8 @@ mod tests {
             admission_wait_mins: None,
             copy_dirs: None,
             agent_env: None,
+            worktree_env: None,
+            worktree_env_file: None,
         };
         let cfg = merge_work(Some(global), Some(repo), None).expect("should merge");
         // Overridden field wins.
@@ -7777,6 +7842,73 @@ mod tests {
                 ("TMPDIR".to_string(), "/repo".to_string()),
             ])
         );
+    }
+
+    #[test]
+    fn worktree_env_is_empty_by_default_and_targets_env_local_override() {
+        let cfg = load_global_work("").expect("should load");
+        assert!(cfg.work.worktree_env.vars.is_empty());
+        assert_eq!(cfg.work.worktree_env.file, ".env.local.override");
+    }
+
+    #[test]
+    fn worktree_env_parses_a_table_of_templates_and_a_file() {
+        let cfg = load_global_work(
+            "worktree_env_file = \".env.wt\"\n[work.worktree_env]\nDB = \"app_test_{worktree_hash}\"",
+        )
+        .expect("should load");
+        assert_eq!(
+            cfg.work.worktree_env.vars,
+            BTreeMap::from([("DB".to_string(), "app_test_{worktree_hash}".to_string())])
+        );
+        assert_eq!(cfg.work.worktree_env.file, ".env.wt");
+    }
+
+    #[test]
+    fn worktree_env_rejects_a_bad_key_or_an_unknown_placeholder() {
+        for entry in ["\"MY-DB\" = \"x\"", "DB = \"x_{ticket}\""] {
+            let err = load_global_work(&format!("[work.worktree_env]\n{entry}")).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidWorktreeEnv { .. }),
+                "{entry}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_env_file_rejects_paths_that_escape_the_worktree() {
+        for bad in ["../.env", "/tmp/.env", ""] {
+            let err = load_global_work(&format!("worktree_env_file = \"{bad}\"")).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidWorktreeEnvFile { .. }),
+                "{bad}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_worktree_env_overrides_global_entries_key_by_key() {
+        let global = RawWorkConfig {
+            worktree_env: Some(BTreeMap::from([
+                ("DB".to_string(), "global".to_string()),
+                ("FOO".to_string(), "global".to_string()),
+            ])),
+            worktree_env_file: Some(".env.global".to_string()),
+            ..Default::default()
+        };
+        let repo = RawWorkConfig {
+            worktree_env: Some(BTreeMap::from([("DB".to_string(), "repo".to_string())])),
+            ..Default::default()
+        };
+        let cfg = merge_work(Some(global), Some(repo), None).expect("should merge");
+        assert_eq!(
+            cfg.worktree_env.vars,
+            BTreeMap::from([
+                ("DB".to_string(), "repo".to_string()),
+                ("FOO".to_string(), "global".to_string()),
+            ])
+        );
+        assert_eq!(cfg.worktree_env.file, ".env.global");
     }
 
     #[test]
