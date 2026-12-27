@@ -49,3 +49,4 @@ pub mod tmux;
 pub mod vdiff;
 pub mod viewer;
 pub mod walkthrough;
+pub mod worktree_env;

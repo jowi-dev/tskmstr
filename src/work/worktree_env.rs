@@ -1,0 +1,290 @@
+//! Per-worktree environment variables written into a new worktree
+//! (GitHub issue #288), configured as a `[work.worktree_env]` table.
+//!
+//! Every worktree tm creates on one machine shares whatever the repo's
+//! devshell sets up, including the name of its test database. Two
+//! worktrees that run tests against the same database share its table
+//! locks, so one worktree's `TRUNCATE` can deadlock another worktree's
+//! insert. A `[work.worktree_env]` entry gives each worktree its own value:
+//!
+//! ```toml
+//! [work.worktree_env]
+//! AXIOM_TEST_DATABASE_NAME = "axiom_test_{worktree_hash}"
+//! ```
+//!
+//! When tm provisions a worktree, it renders each template and appends one
+//! `export KEY='value'` line per entry to a file in the worktree,
+//! [`DEFAULT_FILE`] unless `[work] worktree_env_file` names another. The
+//! repo's devshell is expected to source that file, so every command run in
+//! the worktree sees the values. tm writes the file only when it creates
+//! the worktree; worktrees made by other tools do not get it.
+//!
+//! A template is used as written, except for these placeholders:
+//!
+//! - `{worktree_hash}`: the first [`HASH_LEN`] hex digits of the SHA-256
+//!   of the worktree's absolute path, with symlinks resolved. A shell
+//!   computes the same value with
+//!   `printf %s "$(git rev-parse --show-toplevel)" | sha256sum | cut -c1-8`,
+//!   so a test setup can derive the name itself when the file is missing.
+//! - `{worktree_name}`: the worktree directory's name, e.g. `gh-288`.
+//!
+//! Config load rejects any other `{...}` placeholder, so a misspelled one
+//! fails loudly instead of ending up in the value.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+
+/// The file tm writes the variables into when `[work] worktree_env_file`
+/// is unset. tm already links the main checkout's `.env.local` into each
+/// worktree; this file sits next to it for values that must differ per
+/// worktree.
+pub const DEFAULT_FILE: &str = ".env.local.override";
+
+/// How many hex digits of the path hash `{worktree_hash}` expands to.
+pub const HASH_LEN: usize = 8;
+
+/// The placeholders a template may use.
+const PLACEHOLDERS: [&str; 2] = ["worktree_hash", "worktree_name"];
+
+/// Validated `[work.worktree_env]` and `[work] worktree_env_file` settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeEnv {
+    /// The file, relative to the worktree root, that the variables are
+    /// appended to.
+    pub file: String,
+    /// Variable name to template. Empty means tm writes nothing.
+    pub vars: BTreeMap<String, String>,
+}
+
+impl Default for WorktreeEnv {
+    fn default() -> Self {
+        WorktreeEnv {
+            file: DEFAULT_FILE.to_string(),
+            vars: BTreeMap::new(),
+        }
+    }
+}
+
+/// Why one `[work.worktree_env]` entry is invalid. Returned by [`validate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidEntry {
+    /// The key is not a shell variable name, so an `export` line cannot
+    /// set it.
+    BadKey,
+    /// The template has a `{` with no matching `}`, or names a placeholder
+    /// tm does not know.
+    UnknownPlaceholder(String),
+}
+
+impl std::fmt::Display for InvalidEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InvalidEntry::BadKey => write!(
+                f,
+                "the key must be a shell variable name (letters, digits and `_`, not starting with a digit)"
+            ),
+            InvalidEntry::UnknownPlaceholder(name) => write!(
+                f,
+                "unknown placeholder `{{{name}}}`; the known placeholders are {{worktree_hash}} and {{worktree_name}}"
+            ),
+        }
+    }
+}
+
+/// Checks one configured entry. Config load calls this for every entry, so
+/// [`render`] can assume each template is valid.
+pub fn validate(key: &str, template: &str) -> Result<(), InvalidEntry> {
+    let mut chars = key.chars();
+    let starts_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    if !starts_ok || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(InvalidEntry::BadKey);
+    }
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            return Err(InvalidEntry::UnknownPlaceholder(after.to_string()));
+        };
+        let name = &after[..close];
+        if !PLACEHOLDERS.contains(&name) {
+            return Err(InvalidEntry::UnknownPlaceholder(name.to_string()));
+        }
+        rest = &after[close + 1..];
+    }
+    Ok(())
+}
+
+/// The first [`HASH_LEN`] hex digits of the SHA-256 of `path`'s bytes.
+pub fn worktree_hash(path: &Path) -> String {
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    hex[..HASH_LEN].to_string()
+}
+
+/// Expands the placeholders in a template that [`validate`] accepted.
+pub fn render(template: &str, hash: &str, name: &str) -> String {
+    template
+        .replace("{worktree_hash}", hash)
+        .replace("{worktree_name}", name)
+}
+
+/// `value` in single quotes, with each `'` written as `'\''`, so a POSIX
+/// shell reads it back unchanged.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// Appends one `export KEY='value'` line per configured variable to
+/// `env.file` inside `wt_path`, keeping anything the file already holds.
+/// Returns the line to print, or `None` when no variables are configured.
+pub fn write(wt_path: &Path, env: &WorktreeEnv) -> io::Result<Option<String>> {
+    if env.vars.is_empty() {
+        return Ok(None);
+    }
+    // Hash the path with symlinks resolved, the form
+    // `git rev-parse --show-toplevel` prints, so a test setup that hashes
+    // that output gets the same value.
+    let resolved = wt_path.canonicalize()?;
+    let hash = worktree_hash(&resolved);
+    let name = resolved
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let path = wt_path.join(&env.file);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    for (key, template) in &env.vars {
+        let value = render(template, &hash, &name);
+        writeln!(file, "export {key}={}", shell_quote(&value))?;
+    }
+    let keys: Vec<&str> = env.vars.keys().map(String::as_str).collect();
+    Ok(Some(format!("Wrote {} to {}", keys.join(", "), env.file)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn env(vars: &[(&str, &str)]) -> WorktreeEnv {
+        WorktreeEnv {
+            file: DEFAULT_FILE.to_string(),
+            vars: vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn validate_accepts_known_placeholders_and_plain_text() {
+        assert_eq!(validate("DB", "app_test_{worktree_hash}"), Ok(()));
+        assert_eq!(validate("_X1", "{worktree_name}-{worktree_hash}"), Ok(()));
+        assert_eq!(validate("PLAIN", "no placeholders"), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_keys_a_shell_cannot_export() {
+        for key in ["", "1DB", "MY-DB", "A=B", "A B"] {
+            assert_eq!(validate(key, "x"), Err(InvalidEntry::BadKey), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_unknown_or_unclosed_placeholders() {
+        assert_eq!(
+            validate("DB", "x_{ticket}"),
+            Err(InvalidEntry::UnknownPlaceholder("ticket".to_string()))
+        );
+        assert_eq!(
+            validate("DB", "x_{worktree_hash"),
+            Err(InvalidEntry::UnknownPlaceholder(
+                "worktree_hash".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn worktree_hash_matches_sha256sum_of_the_path() {
+        // printf %s /home/u/wt/gh-1 | sha256sum | cut -c1-8
+        assert_eq!(worktree_hash(Path::new("/home/u/wt/gh-1")), "71542448");
+        assert_eq!(worktree_hash(Path::new("/a")).len(), HASH_LEN);
+    }
+
+    #[test]
+    fn render_expands_every_placeholder() {
+        assert_eq!(
+            render(
+                "db_{worktree_hash}_{worktree_name}_{worktree_hash}",
+                "abc",
+                "gh-1"
+            ),
+            "db_abc_gh-1_abc"
+        );
+    }
+
+    #[test]
+    fn write_without_vars_writes_nothing() {
+        let dir = tempdir().unwrap();
+        assert_eq!(write(dir.path(), &env(&[])).unwrap(), None);
+        assert!(!dir.path().join(DEFAULT_FILE).exists());
+    }
+
+    #[test]
+    fn write_appends_export_lines_using_the_resolved_path() {
+        let dir = tempdir().unwrap();
+        let wt = dir.path().join("gh-7");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(wt.join(DEFAULT_FILE), "export KEEP=1\n").unwrap();
+
+        let message = write(
+            &wt,
+            &env(&[("DB", "t_{worktree_hash}"), ("N", "{worktree_name}")]),
+        )
+        .unwrap()
+        .unwrap();
+
+        let hash = worktree_hash(&wt.canonicalize().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(wt.join(DEFAULT_FILE)).unwrap(),
+            format!("export KEEP=1\nexport DB='t_{hash}'\nexport N='gh-7'\n")
+        );
+        assert_eq!(message, format!("Wrote DB, N to {DEFAULT_FILE}"));
+    }
+
+    #[test]
+    fn write_quotes_values_so_a_shell_reads_them_back_unchanged() {
+        let dir = tempdir().unwrap();
+        write(dir.path(), &env(&[("V", "it's $HOME")])).unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(". ./{DEFAULT_FILE} && printf %s \"$V\""))
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "it's $HOME");
+    }
+
+    #[test]
+    fn write_honours_a_configured_file_in_a_subdirectory() {
+        let dir = tempdir().unwrap();
+        let mut e = env(&[("V", "x")]);
+        e.file = "config/.env.wt".to_string();
+        write(dir.path(), &e).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config/.env.wt")).unwrap(),
+            "export V='x'\n"
+        );
+    }
+}
