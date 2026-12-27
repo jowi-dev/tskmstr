@@ -1333,6 +1333,7 @@ pub fn prepare_run_lane(
             &wt_name,
             Some(&base),
             &config.copy_dirs,
+            &config.worktree_env,
         )? {
             writeln!(out, "{message}")?;
         }

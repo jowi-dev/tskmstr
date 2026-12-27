@@ -168,8 +168,46 @@ pub fn write(wt_path: &Path, env: &WorktreeEnv) -> io::Result<Option<String>> {
         let value = render(template, &hash, &name);
         writeln!(file, "export {key}={}", shell_quote(&value))?;
     }
+    exclude_unless_ignored(wt_path, &env.file)?;
     let keys: Vec<&str> = env.vars.keys().map(String::as_str).collect();
     Ok(Some(format!("Wrote {} to {}", keys.join(", "), env.file)))
+}
+
+/// Adds `/<file>` to the repository's `info/exclude` when git does not
+/// already ignore `file` in the worktree at `wt_path`.
+///
+/// The file is new and untracked, so without this `git status` would show
+/// it and `tm work run` would refuse to start in a dirty worktree. Git
+/// reads `info/exclude` from the repository's common directory, so the
+/// entry covers every worktree of the repo; it only hides a file tm
+/// writes. Outside a git repository this does nothing.
+fn exclude_unless_ignored(wt_path: &Path, file: &str) -> io::Result<()> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(wt_path)
+            .args(args)
+            .output()
+    };
+    // `check-ignore` exits 0 for an ignored path, 1 for one that is not
+    // ignored, and 128 outside a repository.
+    if git(&["check-ignore", "-q", "--", file])?.status.code() != Some(1) {
+        return Ok(());
+    }
+    let output = git(&["rev-parse", "--git-common-dir"])?;
+    if !output.status.success() {
+        return Ok(());
+    }
+    let common = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let info = wt_path.join(common).join("info");
+    std::fs::create_dir_all(&info)?;
+    let mut exclude = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(info.join("exclude"))?;
+    // A leading newline keeps the entry on its own line if the existing
+    // file does not end with one; git skips the blank line.
+    writeln!(exclude, "\n/{file}")
 }
 
 #[cfg(test)]

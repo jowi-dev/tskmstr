@@ -22,6 +22,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::work::git::{GitError, GitOps};
+use crate::work::worktree_env::{self, WorktreeEnv};
 
 /// Whether `path` is a plain relative path that stays inside the directory
 /// it is joined to: not empty, not absolute, and with no `..` components.
@@ -35,11 +36,13 @@ pub fn is_contained_relative_path(path: &str) -> bool {
         && p.components().any(|c| matches!(c, Component::Normal(_)))
 }
 
-/// Provision a worktree with [`GitOps::provision_worktree`], then copy each
-/// of `dirs` from `repo_dir` into it. Returns the lines to print: "Linked
-/// .env.local from main repo" when that link was made, then
-/// [`CopyReport::messages`]. A failed copy is not an error: the worktree
-/// just builds that directory itself, as it would with no `copy_dirs`
+/// Provision a worktree with [`GitOps::provision_worktree`], copy each of
+/// `dirs` from `repo_dir` into it, then write `env`'s per-worktree
+/// variables into it (see [`crate::work::worktree_env`]). Returns the lines
+/// to print: "Linked .env.local from main repo" when that link was made,
+/// then [`CopyReport::messages`], then the line naming the variables
+/// written. A failed copy or env write is not an error: it prints a
+/// warning, and the worktree carries on as it would with neither
 /// configured.
 pub fn provision_worktree(
     git: &dyn GitOps,
@@ -48,12 +51,21 @@ pub fn provision_worktree(
     branch: &str,
     from_base: Option<&str>,
     dirs: &[String],
+    env: &WorktreeEnv,
 ) -> Result<Vec<String>, GitError> {
     let mut messages = Vec::new();
     if git.provision_worktree(repo_dir, wt_path, branch, from_base)? {
         messages.push("Linked .env.local from main repo".to_string());
     }
     messages.extend(copy_dirs(repo_dir, wt_path, dirs).messages());
+    match worktree_env::write(wt_path, env) {
+        Ok(Some(message)) => messages.push(message),
+        Ok(None) => {}
+        Err(err) => messages.push(format!(
+            "warning: could not write worktree env to {}: {err}",
+            env.file
+        )),
+    }
     Ok(messages)
 }
 
@@ -331,13 +343,48 @@ mod tests {
         fs::create_dir_all(repo.join("deps/pkg")).unwrap();
         let wt = root.path().join("wt");
 
-        let messages =
-            provision_worktree(&ShellGitOps::new(), &repo, &wt, "lane", None, &deps()).unwrap();
+        let messages = provision_worktree(
+            &ShellGitOps::new(),
+            &repo,
+            &wt,
+            "lane",
+            None,
+            &deps(),
+            &WorktreeEnv::default(),
+        )
+        .unwrap();
 
         assert!(wt.join("deps/pkg").is_dir());
         assert_eq!(messages.len(), 1);
         assert!(messages[0].ends_with(": deps"), "{messages:?}");
         // The copy is ignored like the original, so the worktree is clean.
+        assert!(ShellGitOps::new().status_is_clean(&wt).unwrap());
+    }
+
+    #[test]
+    fn provision_writes_worktree_env_and_keeps_the_worktree_clean() {
+        use crate::work::git::ShellGitOps;
+        let root = tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let wt = root.path().join("gh-9");
+        let env = WorktreeEnv {
+            vars: [("DB".to_string(), "t_{worktree_name}".to_string())].into(),
+            ..WorktreeEnv::default()
+        };
+
+        let messages =
+            provision_worktree(&ShellGitOps::new(), &repo, &wt, "lane", None, &[], &env).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(wt.join(".env.local.override")).unwrap(),
+            "export DB='t_gh-9'\n"
+        );
+        assert_eq!(messages, vec!["Wrote DB to .env.local.override"]);
+        // The repo does not ignore the file, so tm excludes it; otherwise
+        // the run would refuse to start in a dirty worktree.
         assert!(ShellGitOps::new().status_is_clean(&wt).unwrap());
     }
 
@@ -353,6 +400,7 @@ mod tests {
             "lane",
             Some("main"),
             &[],
+            &WorktreeEnv::default(),
         )
         .unwrap();
 

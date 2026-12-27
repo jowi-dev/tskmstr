@@ -1368,6 +1368,7 @@ pub fn new(
             branch_name,
             from_base,
             &ctx.config.copy_dirs,
+            &ctx.config.worktree_env,
         )? {
             writeln!(out, "{message}")?;
         }
