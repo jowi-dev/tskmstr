@@ -1878,58 +1878,20 @@ fn overview_load_msg(load: crate::tui::overview_loader::OverviewLoad) -> Msg {
     }
 }
 
-/// Join the run store into [`crate::runs::overview::OverviewRow`]s, one per
-/// `(scope, ticket)`, for the tickets still in flight (see
-/// [`crate::runs::RunStore::active_overview_runs`]). Older runs are never
-/// read, so a refresh costs the same however much history the store holds
-/// (GitHub issue #291).
+/// Build the overview's rows with [`crate::cli::overview::load_rows`], the
+/// same loader `tm overview --json` uses (GitHub issue #284), so the screen
+/// and the JSON never disagree. Both the event-loop path and the worker
+/// thread (GitHub issue #291) call this.
 ///
-/// Runs-only for now (GitHub issue #83): the tracker signals are empty, so
-/// no row reaches a PR stage or Not started until the per-repo poller
-/// (ADR-0009 slice 3) feeds them in. Repo roots come from `runs.repo_root`,
-/// falling back to the row's worktree through `repo_roots` (GitHub issue
-/// #87), which spawns at most one `git` per worktree.
-///
-/// Running runs with a session id are checked against thatch chat (GitHub
-/// issue #223): one awaiting a reply reads as needs input. Without
-/// `thatch` on `PATH` no run is flagged.
+/// Repo roots fall back to the row's worktree through `repo_roots` (GitHub
+/// issue #87), which spawns at most one `git` per worktree.
 pub(crate) fn load_overview_rows(
     store: &crate::runs::RunStore,
     thatch: &dyn crate::work::thatch_chat::ThatchRunner,
     repo_roots: &RepoRootCache,
 ) -> crate::tui::overview_loader::OverviewLoad {
-    use crate::runs::overview;
-    let mut runs = store
-        .active_overview_runs(overview::ACTIVE_SCOPE_WINDOW_SECS)
-        .map_err(|err| err.to_string())?;
-    flag_runs_awaiting_reply(thatch, &mut runs);
-    Ok(overview::join_rows(
-        &runs,
-        &overview::TrackerSignals::default(),
-        crate::tui::ui::STALE_HEARTBEAT_SECS,
-        &|worktree| repo_roots.resolve(worktree),
-    ))
-}
-
-/// Set [`crate::runs::overview::OverviewRun::awaiting_reply`] on each
-/// running run whose thatch chat session is waiting on an answer.
-fn flag_runs_awaiting_reply(
-    thatch: &dyn crate::work::thatch_chat::ThatchRunner,
-    runs: &mut [crate::runs::overview::OverviewRun],
-) {
-    let session_ids: Vec<String> = runs
-        .iter()
-        .filter(|run| run.status == crate::runs::RunStatus::Running)
-        .filter_map(|run| run.session_id.clone())
-        .collect();
-    let waiting = crate::work::thatch_chat::lanes_awaiting_reply(thatch, &session_ids);
-    for run in runs.iter_mut() {
-        run.awaiting_reply = run.status == crate::runs::RunStatus::Running
-            && run
-                .session_id
-                .as_ref()
-                .is_some_and(|id| waiting.contains(id));
-    }
+    crate::cli::overview::load_rows(store, thatch, &|worktree| repo_roots.resolve(worktree))
+        .map_err(|err| err.to_string())
 }
 
 /// Run `Cmd::LoadSystem`: sample the overview's system header (GitHub issue

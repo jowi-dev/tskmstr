@@ -20,6 +20,7 @@ pub mod drift;
 pub mod graph;
 pub mod init;
 pub mod merge_queue;
+pub mod overview;
 pub mod pr;
 pub mod ready;
 pub mod review;
