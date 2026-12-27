@@ -4263,10 +4263,17 @@ fn tick(mut app: App) -> (App, Vec<Cmd>) {
 /// it still exists, otherwise clamping the row within the current column
 /// (mirroring [`clamp_row`]'s board behavior). On the first load after
 /// [`Msg::ToggleOverview`] the handed-over ticket wins instead: its focused
-/// run if that card is visible, else any visible card of the ticket.
+/// run if that card is visible, else any visible card of the ticket. Runs
+/// load on a worker thread (GitHub issue #290), so a load can land after
+/// `Tab` moved to another screen; that load leaves the focus for the
+/// screen it was handed to.
 fn runs_loaded(app: &mut App, cards: Vec<RunCard>) {
     let preferred_id = app.selected_run_card().map(|c| c.id);
-    let focus = app.view_focus.take();
+    let focus = if app.screen == Screen::Runs {
+        app.view_focus.take()
+    } else {
+        None
+    };
     app.runs = cards;
 
     let found = match focus {
@@ -8414,6 +8421,29 @@ mod tests {
         let (app, _) = update(app, Msg::RunsLoaded(vec![]));
         assert_eq!(app.runs_selected_row, 0);
         assert!(app.selected_run_card().is_none());
+    }
+
+    /// GitHub issue #290: runs load on a worker thread, so a load can land
+    /// after `Tab` moved to the overview. It must leave the ticket handed
+    /// to the overview for the overview's own load.
+    #[test]
+    fn a_runs_load_landing_on_the_overview_keeps_the_overview_focus() {
+        let focus = ViewFocus {
+            key: crate::runs::overview::TicketKey::new("github:a/b", "GH-1"),
+            run_id: Some(1),
+        };
+        let app = App {
+            screen: Screen::Overview,
+            view_focus: Some(focus.clone()),
+            ..App::new()
+        };
+
+        let (app, _) = update(
+            app,
+            Msg::RunsLoaded(vec![run_card(1, "GH-1", crate::runs::RunStatus::Running)]),
+        );
+
+        assert_eq!(app.view_focus, Some(focus));
     }
 
     #[test]

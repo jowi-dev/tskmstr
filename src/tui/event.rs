@@ -1384,6 +1384,10 @@ pub struct WatchDeps {
     /// #291). `None` loads on the event-loop thread through `store`,
     /// `thatch` and `repo_roots` above, as tests do.
     pub overview_loader: Option<crate::tui::overview_loader::OverviewLoader>,
+    /// Loads the runs board's cards on a worker thread (GitHub issue #290),
+    /// so a slow load never blocks key presses. `None` loads on the
+    /// event-loop thread instead, which tests use.
+    pub runs_loader: Option<crate::tui::runs_loader::RunsLoader>,
 }
 
 /// The autopilot host a board or overview runs (GitHub issue #116).
@@ -1607,6 +1611,11 @@ fn run_watch_loop(
             app = run_watch_cmds(next_app, cmds, &deps, &mut terminal, &mut launches);
         }
 
+        for msg in drain_runs(&deps) {
+            let (next_app, cmds) = update(app, msg);
+            app = run_watch_cmds(next_app, cmds, &deps, &mut terminal, &mut launches);
+        }
+
         for msg in drain_autopilot(&deps.autopilot) {
             let (next_app, cmds) = update(app, msg);
             app = run_watch_cmds(next_app, cmds, &deps, &mut terminal, &mut launches);
@@ -1789,27 +1798,64 @@ fn execute_watch(deps: &WatchDeps, cmd: Cmd) -> Vec<Msg> {
     }
 }
 
-/// Run `Cmd::LoadRuns`: list every run and map it to a
-/// [`crate::tui::app::RunCard`].
-///
-/// Fetches each run's full event timeline (via
-/// [`crate::runs::RunStore::events_for_run`]) to compute its latest
-/// checklist for the card's progress marker. This re-fetches events already
-/// read for the (much rarer) detail window rather than adding a dedicated
-/// `latest_event_of_kind` store query: run and per-run event counts are
-/// small in this local SQLite store, `run_events` is already indexed by
-/// `run_id`, and `LoadRuns` only fires every other tick (~500ms), so the
-/// N+1 query pattern here stays cheap.
+/// Run `Cmd::LoadRuns`. With [`WatchDeps::runs_loader`] set, ask the
+/// worker thread for a load and return nothing: the cards arrive later
+/// through [`drain_runs`] (GitHub issue #290). Without one, load on this
+/// thread.
 fn load_runs(deps: &WatchDeps) -> Vec<Msg> {
-    match deps.store.list_runs() {
-        Ok(summaries) => vec![Msg::RunsLoaded(
-            summaries
-                .into_iter()
-                .map(|summary| run_summary_to_card(deps, summary))
-                .collect(),
-        )],
-        Err(err) => vec![Msg::RunsFailed(err.to_string())],
+    if let Some(loader) = &deps.runs_loader {
+        loader.request();
+        return Vec::new();
     }
+    vec![runs_load_msg(load_run_cards(&deps.store))]
+}
+
+/// Every runs load the worker finished since the last call, as
+/// [`Msg::RunsLoaded`] or [`Msg::RunsFailed`]. Called once per loop
+/// iteration; empty without a [`WatchDeps::runs_loader`].
+fn drain_runs(deps: &WatchDeps) -> Vec<Msg> {
+    deps.runs_loader
+        .as_ref()
+        .map(|loader| loader.drain().into_iter().map(runs_load_msg).collect())
+        .unwrap_or_default()
+}
+
+/// The [`Msg`] that reports one runs load.
+fn runs_load_msg(load: crate::tui::runs_loader::RunsLoad) -> Msg {
+    match load {
+        Ok(cards) => Msg::RunsLoaded(cards),
+        Err(err) => Msg::RunsFailed(err),
+    }
+}
+
+/// The cards `tm runs watch` shows, in two queries however many runs the
+/// store holds (GitHub issue #290).
+///
+/// [`crate::runs::RunStore::watch_runs`] picks every unfinished run plus
+/// the newest finished runs of the last week, up to
+/// [`crate::runs::WATCH_FINISHED_LIMIT`]. Then
+/// [`crate::runs::RunStore::latest_checklists`] reads the picked runs'
+/// latest checklists, for each card's progress marker, in one query.
+pub fn load_run_cards(
+    store: &crate::runs::RunStore,
+) -> Result<Vec<crate::tui::app::RunCard>, String> {
+    let summaries = store
+        .watch_runs(
+            crate::runs::WATCH_FINISHED_WINDOW_SECS,
+            crate::runs::WATCH_FINISHED_LIMIT,
+        )
+        .map_err(|err| err.to_string())?;
+    let ids: Vec<i64> = summaries.iter().map(|summary| summary.id).collect();
+    let mut checklists = store
+        .latest_checklists(&ids)
+        .map_err(|err| err.to_string())?;
+    Ok(summaries
+        .into_iter()
+        .map(|summary| {
+            let checklist = checklists.remove(&summary.id);
+            run_summary_to_card(summary, checklist)
+        })
+        .collect())
 }
 
 /// Run `Cmd::LoadOverview` on the event-loop thread: [`load_overview_rows`]
@@ -1966,16 +2012,11 @@ fn open_board_window(
 }
 
 /// Map a [`crate::runs::RunSummary`] to a [`crate::tui::app::RunCard`],
-/// attaching its latest checklist (if any) per [`load_runs`]'s doc comment.
+/// attaching its latest checklist (if any), as [`load_run_cards`] reads it.
 fn run_summary_to_card(
-    deps: &WatchDeps,
     summary: crate::runs::RunSummary,
+    checklist: Option<crate::runs::ChecklistState>,
 ) -> crate::tui::app::RunCard {
-    let checklist = deps
-        .store
-        .events_for_run(summary.id)
-        .ok()
-        .and_then(|events| crate::runs::latest_checklist(&events));
     crate::tui::app::RunCard {
         id: summary.id,
         ticket: summary.ticket,
@@ -5303,6 +5344,7 @@ mod tests {
             autopilot: AutopilotDeps::default(),
             thatch: Box::new(crate::work::thatch_chat::FakeThatchRunner::missing()),
             overview_loader: None,
+            runs_loader: None,
         }
     }
 
@@ -5752,6 +5794,83 @@ mod tests {
             }
             other => panic!("expected RunsLoaded, got {other:?}"),
         }
+    }
+
+    /// GitHub issue #290: with a loader, `LoadRuns` only asks the worker
+    /// for a load, and [`drain_runs`] turns the finished load into
+    /// `RunsLoaded` on a later loop iteration.
+    #[test]
+    fn load_runs_with_a_loader_hands_the_load_to_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runs.db");
+        let store = crate::runs::RunStore::open(&path).unwrap();
+        store.start_run(&start_params("PROJ-1")).unwrap();
+        let deps = WatchDeps {
+            runs_loader: Some(crate::tui::runs_loader::RunsLoader::for_store(path)),
+            ..watch_deps(store)
+        };
+
+        assert!(execute_watch(&deps, Cmd::LoadRuns).is_empty());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let msgs = loop {
+            let msgs = drain_runs(&deps);
+            if !msgs.is_empty() {
+                break msgs;
+            }
+            assert!(std::time::Instant::now() < deadline, "no load arrived");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        match msgs.as_slice() {
+            [Msg::RunsLoaded(cards)] => assert_eq!(cards[0].ticket, "PROJ-1"),
+            other => panic!("expected RunsLoaded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drain_runs_reports_a_failed_load_as_runs_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::runs::RunStore::open(&dir.path().join("runs.db")).unwrap();
+        let deps = WatchDeps {
+            runs_loader: Some(crate::tui::runs_loader::RunsLoader::spawn(Box::new(|| {
+                Box::new(|| Err("boom".to_string()))
+            }))),
+            ..watch_deps(store)
+        };
+
+        execute_watch(&deps, Cmd::LoadRuns);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let msgs = loop {
+            let msgs = drain_runs(&deps);
+            if !msgs.is_empty() {
+                break msgs;
+            }
+            assert!(std::time::Instant::now() < deadline, "no load arrived");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(matches!(msgs.as_slice(), [Msg::RunsFailed(err)] if err == "boom"));
+    }
+
+    #[test]
+    fn load_run_cards_attaches_each_runs_latest_checklist() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::runs::RunStore::open(&dir.path().join("runs.db")).unwrap();
+        let with = store.start_run(&start_params("PROJ-1")).unwrap();
+        store.start_run(&start_params("PROJ-2")).unwrap();
+        store
+            .add_event(
+                with,
+                "checklist",
+                Some(r#"{"items":[{"text":"write tests","done":true}]}"#),
+            )
+            .unwrap();
+
+        let cards = load_run_cards(&store).unwrap();
+
+        let card = |ticket: &str| cards.iter().find(|c| c.ticket == ticket).unwrap();
+        let checklist = card("PROJ-1").checklist.as_ref().expect("a checklist");
+        assert_eq!(checklist.items[0].text, "write tests");
+        assert!(card("PROJ-2").checklist.is_none());
     }
 
     #[test]
