@@ -1379,6 +1379,11 @@ pub struct WatchDeps {
     /// waiting-on-a-reply signal (GitHub issue #223); see
     /// [`crate::work::thatch_chat`]. Local-only, like `tmux`.
     pub thatch: Box<dyn crate::work::thatch_chat::ThatchRunner>,
+    /// Runs `Cmd::LoadOverview` on a worker thread so keys stay responsive
+    /// while a refresh waits on the store, `thatch` or `git` (GitHub issue
+    /// #291). `None` loads on the event-loop thread through `store`,
+    /// `thatch` and `repo_roots` above, as tests do.
+    pub overview_loader: Option<crate::tui::overview_loader::OverviewLoader>,
 }
 
 /// The autopilot host a board or overview runs (GitHub issue #116).
@@ -1472,6 +1477,16 @@ fn drain_autopilot(autopilot: &AutopilotDeps) -> Vec<Msg> {
         .host
         .as_ref()
         .map(|host| host.drain().into_iter().map(Msg::AutopilotTicked).collect())
+        .unwrap_or_default()
+}
+
+/// Every overview load the worker thread finished since the last call, as
+/// the [`Msg`]s that deliver them (see [`WatchDeps::overview_loader`]).
+/// Called once per loop iteration; empty without a loader.
+fn drain_overview_loads(deps: &WatchDeps) -> Vec<Msg> {
+    deps.overview_loader
+        .as_ref()
+        .map(|loader| loader.drain().into_iter().map(overview_load_msg).collect())
         .unwrap_or_default()
 }
 
@@ -1597,6 +1612,11 @@ fn run_watch_loop(
             app = run_watch_cmds(next_app, cmds, &deps, &mut terminal, &mut launches);
         }
 
+        for msg in drain_overview_loads(&deps) {
+            let (next_app, cmds) = update(app, msg);
+            app = run_watch_cmds(next_app, cmds, &deps, &mut terminal, &mut launches);
+        }
+
         for msg in poll_pending_launches(&mut launches) {
             let (next_app, cmds) = update(app, msg);
             app = run_watch_cmds(next_app, cmds, &deps, &mut terminal, &mut launches);
@@ -1702,6 +1722,10 @@ fn run_watch_cmds<B: Backend>(
             pending.extend(more_cmds);
             continue;
         }
+        if let (Cmd::LoadOverview, Some(loader)) = (&cmd, &deps.overview_loader) {
+            loader.request();
+            continue;
+        }
         if let Cmd::ViewRunLogs { run_id } = cmd {
             let message = match resolve_run_log(&deps.store, run_id, &deps.home) {
                 Ok((path, ticket)) => page_log(terminal, &path, &ticket),
@@ -1788,35 +1812,57 @@ fn load_runs(deps: &WatchDeps) -> Vec<Msg> {
     }
 }
 
-/// Run `Cmd::LoadOverview`: join the run store into
-/// [`crate::runs::overview::OverviewRow`]s, one per `(scope, ticket)`, for
-/// the scopes still in flight (see
-/// [`crate::runs::overview::active_scope_runs`]).
+/// Run `Cmd::LoadOverview` on the event-loop thread: [`load_overview_rows`]
+/// against [`WatchDeps`]. `tm overview` itself loads on a worker thread
+/// instead (see [`WatchDeps::overview_loader`]); this path serves tests and
+/// any [`WatchDeps`] built without a loader.
+fn load_overview(deps: &WatchDeps) -> Vec<Msg> {
+    vec![overview_load_msg(load_overview_rows(
+        &deps.store,
+        deps.thatch.as_ref(),
+        &deps.repo_roots,
+    ))]
+}
+
+/// The [`Msg`] that delivers one overview load to `update`.
+fn overview_load_msg(load: crate::tui::overview_loader::OverviewLoad) -> Msg {
+    match load {
+        Ok(rows) => Msg::OverviewLoaded(rows),
+        Err(err) => Msg::RunsFailed(err),
+    }
+}
+
+/// Join the run store into [`crate::runs::overview::OverviewRow`]s, one per
+/// `(scope, ticket)`, for the tickets still in flight (see
+/// [`crate::runs::RunStore::active_overview_runs`]). Older runs are never
+/// read, so a refresh costs the same however much history the store holds
+/// (GitHub issue #291).
 ///
 /// Runs-only for now (GitHub issue #83): the tracker signals are empty, so
 /// no row reaches a PR stage or Not started until the per-repo poller
 /// (ADR-0009 slice 3) feeds them in. Repo roots come from `runs.repo_root`,
-/// falling back to the row's worktree through [`WatchDeps::repo_roots`]
-/// (GitHub issue #87), which spawns at most one `git` per worktree.
+/// falling back to the row's worktree through `repo_roots` (GitHub issue
+/// #87), which spawns at most one `git` per worktree.
 ///
 /// Running runs with a session id are checked against thatch chat (GitHub
 /// issue #223): one awaiting a reply reads as needs input. Without
 /// `thatch` on `PATH` no run is flagged.
-fn load_overview(deps: &WatchDeps) -> Vec<Msg> {
+pub(crate) fn load_overview_rows(
+    store: &crate::runs::RunStore,
+    thatch: &dyn crate::work::thatch_chat::ThatchRunner,
+    repo_roots: &RepoRootCache,
+) -> crate::tui::overview_loader::OverviewLoad {
     use crate::runs::overview;
-    match deps.store.overview_runs() {
-        Ok(runs) => {
-            let mut runs = overview::active_scope_runs(&runs, overview::ACTIVE_SCOPE_WINDOW_SECS);
-            flag_runs_awaiting_reply(deps.thatch.as_ref(), &mut runs);
-            vec![Msg::OverviewLoaded(overview::join_rows(
-                &runs,
-                &overview::TrackerSignals::default(),
-                crate::tui::ui::STALE_HEARTBEAT_SECS,
-                &|worktree| deps.repo_roots.resolve(worktree),
-            ))]
-        }
-        Err(err) => vec![Msg::RunsFailed(err.to_string())],
-    }
+    let mut runs = store
+        .active_overview_runs(overview::ACTIVE_SCOPE_WINDOW_SECS)
+        .map_err(|err| err.to_string())?;
+    flag_runs_awaiting_reply(thatch, &mut runs);
+    Ok(overview::join_rows(
+        &runs,
+        &overview::TrackerSignals::default(),
+        crate::tui::ui::STALE_HEARTBEAT_SECS,
+        &|worktree| repo_roots.resolve(worktree),
+    ))
 }
 
 /// Set [`crate::runs::overview::OverviewRun::awaiting_reply`] on each
@@ -5256,6 +5302,7 @@ mod tests {
             repo_roots: RepoRootCache::new(Box::new(|_| None)),
             autopilot: AutopilotDeps::default(),
             thatch: Box::new(crate::work::thatch_chat::FakeThatchRunner::missing()),
+            overview_loader: None,
         }
     }
 
@@ -5441,6 +5488,70 @@ mod tests {
         );
 
         assert_eq!(app.status_line, "detached from tm-proj-proj-1");
+    }
+
+    /// GitHub issue #291: with a loader, `LoadOverview` goes to the worker
+    /// thread and `run_watch_cmds` returns without the rows; they arrive
+    /// through [`drain_overview_loads`] on a later loop iteration.
+    #[test]
+    fn run_watch_cmds_hands_load_overview_to_the_worker_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runs.db");
+        let store = crate::runs::RunStore::open(&path).unwrap();
+        store
+            .start_run(&crate::runs::StartRun {
+                scope: "github:a/b".to_string(),
+                ..start_params("GH-1")
+            })
+            .unwrap();
+        let worker_path = path.clone();
+        let deps = WatchDeps {
+            overview_loader: Some(crate::tui::overview_loader::OverviewLoader::spawn(
+                Box::new(move || {
+                    Ok(crate::tui::overview_loader::OverviewSource {
+                        store: crate::runs::RunStore::open(&worker_path)
+                            .map_err(|e| e.to_string())?,
+                        thatch: Box::new(crate::work::thatch_chat::FakeThatchRunner::missing()),
+                        repo_roots: RepoRootCache::new(Box::new(|_| None)),
+                    })
+                }),
+            )),
+            ..watch_deps(store)
+        };
+        let mut terminal = test_terminal();
+        let app = App {
+            screen: crate::tui::app::Screen::Overview,
+            ..App::new()
+        };
+
+        let app = run_watch_cmds(
+            app,
+            vec![Cmd::LoadOverview],
+            &deps,
+            &mut terminal,
+            &mut Vec::new(),
+        );
+        assert!(
+            app.overview_rows.is_empty(),
+            "no rows before the worker answers"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let msgs = loop {
+            let msgs = drain_overview_loads(&deps);
+            if !msgs.is_empty() {
+                break msgs;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never answered"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        match msgs.as_slice() {
+            [Msg::OverviewLoaded(rows)] => assert_eq!(rows[0].key.ticket, "GH-1"),
+            other => panic!("expected OverviewLoaded, got {other:?}"),
+        }
     }
 
     /// Every spawn's argv and cwd, shared with the test after the launcher
@@ -5663,6 +5774,49 @@ mod tests {
                     crate::runs::overview::TicketKey::new("github:a/b", "GH-1")
                 );
                 assert_eq!(rows[0].stage, crate::runs::overview::Stage::Running);
+            }
+            other => panic!("expected OverviewLoaded, got {other:?}"),
+        }
+    }
+
+    /// GitHub issue #291: a ticket idle past the active window drops out
+    /// even while another ticket in the same repo is running, so the
+    /// refresh never reads its runs.
+    #[test]
+    fn execute_watch_load_overview_drops_an_idle_ticket_in_an_active_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::runs::RunStore::open(&dir.path().join("runs.db")).unwrap();
+        let stale = store
+            .start_run(&crate::runs::StartRun {
+                scope: "github:a/b".to_string(),
+                ..start_params("GH-1")
+            })
+            .unwrap();
+        store
+            .finish_run(
+                stale,
+                &crate::runs::FinishRun {
+                    status: crate::runs::RunStatus::Failed,
+                    ..crate::runs::FinishRun::default()
+                },
+            )
+            .unwrap();
+        store.backdate_end_for_tests(stale, 30);
+        store
+            .start_run(&crate::runs::StartRun {
+                scope: "github:a/b".to_string(),
+                ..start_params("GH-2")
+            })
+            .unwrap();
+
+        let msgs = execute_watch(&watch_deps(store), Cmd::LoadOverview);
+        match msgs.as_slice() {
+            [Msg::OverviewLoaded(rows)] => {
+                let keys: Vec<_> = rows.iter().map(|row| row.key.clone()).collect();
+                assert_eq!(
+                    keys,
+                    vec![crate::runs::overview::TicketKey::new("github:a/b", "GH-2")]
+                );
             }
             other => panic!("expected OverviewLoaded, got {other:?}"),
         }

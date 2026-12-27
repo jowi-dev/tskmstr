@@ -3060,6 +3060,21 @@ impl RunStore {
             .expect("backdate heartbeat");
     }
 
+    /// Test-only: move `run_id`'s start and end to `days_ago` days in the
+    /// past, for tests outside this module that need a run long finished.
+    #[cfg(test)]
+    pub(crate) fn backdate_end_for_tests(&self, run_id: i64, days_ago: i64) {
+        self.conn
+            .execute(
+                "UPDATE runs SET
+                    started_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2),
+                    ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
+                 WHERE id = ?1",
+                params![run_id, format!("-{days_ago} days")],
+            )
+            .expect("backdate end");
+    }
+
     /// Returns the latest run for `ticket` (by `started_at`, breaking ties
     /// by `id`, both descending), or `None` if it has no runs.
     ///
@@ -3279,7 +3294,41 @@ impl RunStore {
     /// `awaiting_input`/`heartbeat_age_secs` [`RunStore::list_runs_filtered`]
     /// does, plus [`overview::OverviewRun::state_age_secs`].
     pub fn overview_runs(&self) -> Result<Vec<overview::OverviewRun>, RunStoreError> {
-        let sql = "SELECT
+        self.query_overview_runs("", [])
+    }
+
+    /// [`RunStore::overview_runs`] limited to the tickets still in flight,
+    /// for `tm overview`'s refresh (GitHub issue #291): every run of each
+    /// `(scope, ticket)` that has a live run (`running`, `queued`,
+    /// `hibernated`, as [`overview::is_live`]) or a run that ended, or
+    /// started if it never ended, within `window_secs`. A ticket's older
+    /// runs come along, so its row still sees its whole history (fix
+    /// rounds, PR URL, the latest review watch). Runs of tickets idle
+    /// longer than the window are never read, nor are their events.
+    pub fn active_overview_runs(
+        &self,
+        window_secs: i64,
+    ) -> Result<Vec<overview::OverviewRun>, RunStoreError> {
+        self.query_overview_runs(
+            "WHERE (r.scope, r.ticket) IN (
+                SELECT a.scope, a.ticket FROM runs a
+                WHERE a.status IN ('running', 'queued', 'hibernated')
+                   OR (julianday('now') - julianday(COALESCE(a.ended_at, a.started_at))) * 86400
+                        <= ?1
+             )",
+            params![window_secs],
+        )
+    }
+
+    /// The query behind [`RunStore::overview_runs`] and
+    /// [`RunStore::active_overview_runs`]: `filter` is a `WHERE` clause over
+    /// `runs r` (or empty), and `params` binds its placeholders.
+    fn query_overview_runs<P: rusqlite::Params>(
+        &self,
+        filter: &str,
+        params: P,
+    ) -> Result<Vec<overview::OverviewRun>, RunStoreError> {
+        let select = "SELECT
                 r.id, r.scope, r.ticket, r.kind, r.status, r.worktree, r.pr_url, r.repo_root,
                 CASE WHEN r.ended_at IS NULL THEN
                     CAST((julianday('now') - julianday(COALESCE(r.heartbeat_at, r.started_at))) * 86400 AS INTEGER)
@@ -3302,11 +3351,11 @@ impl RunStore {
                     ORDER BY e.at DESC, e.id DESC LIMIT 1)
                     AS review_import,
                 r.session_id
-             FROM runs r
-             ORDER BY r.started_at DESC, r.id DESC";
+             FROM runs r";
+        let sql = format!("{select} {filter} ORDER BY r.started_at DESC, r.id DESC");
 
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], |row| {
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params, |row| {
             let status_str: String = row.get(4)?;
             // Same forward-compat fallback as list_runs_filtered.
             let status = RunStatus::parse(&status_str).unwrap_or(RunStatus::Interrupted);
@@ -10274,6 +10323,143 @@ mod tests {
 
         let ids: Vec<_> = runs.iter().map(|r| (r.id, r.scope.as_str())).collect();
         assert_eq!(ids, vec![(newer, "gh:me/b"), (older, "gh:me/a")]);
+    }
+
+    /// Insert `count` finished lane runs on tickets `OLD-1..=OLD-count`, all
+    /// started and ended `days_ago` days ago, each with one event, in one
+    /// statement so a test can seed thousands quickly.
+    fn seed_old_runs(store: &RunStore, count: i64, days_ago: i64) {
+        store
+            .conn
+            .execute_batch(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+                 INSERT INTO runs (ticket, lane, status, worktree, started_at, ended_at, scope, kind)
+                 SELECT 'OLD-' || i, 'backend', 'failed', '/tmp/wt',
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{days_ago} days'),
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{days_ago} days'),
+                        '{scope}', 'lane'
+                 FROM n;
+                 INSERT INTO run_events (run_id, at, kind)
+                 SELECT id, started_at, 'start' FROM runs WHERE ticket LIKE 'OLD-%';",
+                scope = crate::runs::TEST_SCOPE,
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn active_overview_runs_skips_thousands_of_old_runs() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        seed_old_runs(&store, 3000, 30);
+        let recent = start_lane_with_pid(&store, "GH-1", None);
+        store
+            .finish_run(
+                recent,
+                &FinishRun {
+                    status: RunStatus::Done,
+                    ..FinishRun::default()
+                },
+            )
+            .unwrap();
+        let running = start_lane_with_pid(&store, "GH-2", None);
+
+        let ids: Vec<i64> = store
+            .active_overview_runs(overview::ACTIVE_SCOPE_WINDOW_SECS)
+            .unwrap()
+            .iter()
+            .map(|run| run.id)
+            .collect();
+
+        assert_eq!(ids, vec![running, recent]);
+    }
+
+    #[test]
+    fn active_overview_runs_keeps_a_live_run_however_old() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let hibernated = start_lane_with_pid(&store, "GH-1", None);
+        store
+            .conn
+            .execute(
+                "UPDATE runs SET status = 'hibernated',
+                    started_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-30 days')
+                 WHERE id = ?1",
+                params![hibernated],
+            )
+            .unwrap();
+
+        let runs = store
+            .active_overview_runs(overview::ACTIVE_SCOPE_WINDOW_SECS)
+            .unwrap();
+
+        assert_eq!(
+            runs.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![hibernated]
+        );
+    }
+
+    #[test]
+    fn active_overview_runs_keeps_every_run_of_an_active_ticket() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let old_attempt = start_lane_with_pid(&store, "GH-1", None);
+        store
+            .finish_run(
+                old_attempt,
+                &FinishRun {
+                    status: RunStatus::Failed,
+                    ..FinishRun::default()
+                },
+            )
+            .unwrap();
+        store.backdate_end_for_tests(old_attempt, 30);
+        let retry = start_lane_with_pid(&store, "GH-1", None);
+
+        let ids: Vec<i64> = store
+            .active_overview_runs(overview::ACTIVE_SCOPE_WINDOW_SECS)
+            .unwrap()
+            .iter()
+            .map(|run| run.id)
+            .collect();
+
+        assert_eq!(ids, vec![retry, old_attempt]);
+    }
+
+    #[test]
+    fn active_overview_runs_matches_tickets_within_their_scope() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let stale = store
+            .start_run(&StartRun {
+                scope: "gh:me/a".to_string(),
+                ..start_params("GH-1")
+            })
+            .unwrap();
+        store
+            .finish_run(
+                stale,
+                &FinishRun {
+                    status: RunStatus::Failed,
+                    ..FinishRun::default()
+                },
+            )
+            .unwrap();
+        store.backdate_end_for_tests(stale, 30);
+        let live = store
+            .start_run(&StartRun {
+                scope: "gh:me/b".to_string(),
+                ..start_params("GH-1")
+            })
+            .unwrap();
+
+        let ids: Vec<i64> = store
+            .active_overview_runs(overview::ACTIVE_SCOPE_WINDOW_SECS)
+            .unwrap()
+            .iter()
+            .map(|run| run.id)
+            .collect();
+
+        assert_eq!(ids, vec![live]);
     }
 
     #[test]
