@@ -45,10 +45,15 @@ remote is detected, with the slug pre-filled), writes the repo-local
 tm's repo-local assets; see `docs/decisions/0006-repo-local-assets.md` — and
 the lane's `model`, runner-spelled; see `docs/plans/gh-51-lane-model.md`
 and "Which model a launch uses" below),
-creates the GitHub backend's `tm:status/*` labels, offers to wire
-`status_on_pr` (the status a ticket moves to when `tm pr create` opens its
-PR — defaulting to `"In Review"` under the GitHub backend, the label init
-just created), offers to configure the board's `[work.create]` /
+creates the GitHub backend's `tm:status/*` labels, offers to wire the
+four status transitions (`status_on_create`, `status_on_run_start`,
+`status_on_pr`, `status_on_merge`: the statuses a ticket moves to when it
+is created, when a run starts on it, when its PR opens, and when its PR
+merges — defaulting under the GitHub backend to `"To Do"`, `"In
+Progress"`, `"In Review"` and `"Done"`, the labels init just created; a
+blank answer leaves a key unset), asks for `[work.merge] model` (the
+model a rebase conflict session uses, defaulting to the runner's built-in
+default), offers to configure the board's `[work.create]` /
 `[work.review_watch]` / `[work.audit]` sessions — scaffolding a thatch
 prompt file at `.tskmstr/prompts/{create,review,audit}.md` and wiring each
 section's `prompt_file` at it, so those sessions default to the thatch
@@ -112,9 +117,15 @@ confirmation. A re-run also audits the lanes already in the config and
 offers to scaffold a starter prompt for any whose `prompt_file` (or
 `~/.claude/prompts/<lane>.md` fallback) is missing — that check runs
 whether or not you take up the "add or update a lane?" question, since a
-missing prompt is what fails a lane run's preflight. `tm init --yes`
+missing prompt is what fails a lane run's preflight. On a re-run, an
+absent `status_on_*` key or `[work.merge] model` is offered blank rather
+than with a default, so accepting every default changes nothing; `tm
+update` fills the missing recommended keys instead. `tm init --yes`
 accepts every default for scripted setup: it scaffolds the static
-skeleton and never launches the setup session.
+skeleton and never launches the setup session. On a fresh repo it also
+writes every key `src/config/manifest.rs`'s `EXPECTED_CONFIG_KEYS` has a
+default for on the chosen backend, so a scripted onboarding passes `tm
+check` with no advisory findings.
 
 Every `tm init` run also stamps `.tskmstr.toml`'s top-level `schema_version`
 with the running tskmstr's expected asset/config revision. `tm check` is
@@ -3544,10 +3555,12 @@ ticket is still created/linked either way. The warning is actionable: on
 no match it lists the ticket's available transitions and names `tm
 ticket transition <KEY> <STATUS>` as the manual recovery. `tm ticket
 <KEY>` (plain association, no PR being created) never changes an existing
-ticket's status. `tm init` offers to wire this key when onboarding a
-repo (GitHub defaults it to `"In Review"`), so a fresh repo's board moves
-on PR-open without your having to know the key exists; when unset, `tm pr
-create` leaves every ticket in its current status.
+ticket's status. `tm init` offers to wire this key, together with
+`status_on_create`, `status_on_run_start` and `status_on_merge`, when
+onboarding a repo. On GitHub it defaults them to `"To Do"`, `"In
+Progress"`, `"In Review"` and `"Done"`, so a fresh repo's board moves
+without your having to know the keys exist. When `status_on_pr` is unset,
+`tm pr create` leaves every ticket in its current status.
 
 A `tm work run` lane run applies `status_on_pr` too: when the finished run
 has a PR (found by asking `gh` for the run's branch, or in the agent's
