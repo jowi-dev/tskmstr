@@ -707,10 +707,11 @@ it every couple of seconds stays cheap.
   - `stage`: one of `needs_input`, `awaiting_review`, `ready_to_merge`,
     `needs_review`, `conflicted`, `stuck`, `running`, `not_started`. The
     stages are described above. For now the overview reads only the run
-    db, so `--json` prints only `needs_input`, `awaiting_review`, `stuck`,
-    and `running`. The values `ready_to_merge`, `needs_review`,
-    `conflicted`, and `not_started` are reserved. They will appear once
-    the overview reads tracker and PR signals.
+    db, so `--json` prints only `needs_input`, `awaiting_review`,
+    `needs_review`, `stuck`, and `running`. Today `needs_review` comes
+    from a run that finished with status `review`. The values
+    `ready_to_merge`, `conflicted`, and `not_started` are reserved. They
+    will appear once the overview reads tracker and PR signals.
   - `stage_age_secs`: seconds the ticket has been in that stage, `0` when
     unknown.
   - `run_id`, `run_status`, `kind`: the run the stage came from, its status

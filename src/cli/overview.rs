@@ -29,7 +29,9 @@ pub const OVERVIEW_SCHEMA_VERSION: u32 = 1;
 /// issue #291).
 ///
 /// Runs-only for now (GitHub issue #83): the tracker signals are empty, so
-/// no row reaches a PR stage or Not started. A row's repo root comes from
+/// no row reaches [`Stage::ReadyToMerge`], [`Stage::Conflicted`], or
+/// [`Stage::NotStarted`]. A run with status `review` still reads as
+/// [`Stage::NeedsReview`]. A row's repo root comes from
 /// `runs.repo_root`, falling back to `from_worktree` over the row's
 /// worktree.
 ///
