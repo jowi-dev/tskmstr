@@ -3456,7 +3456,7 @@ impl RunStore {
                     WHERE e.run_id = r.id AND e.kind = 'review_import'
                     ORDER BY e.at DESC, e.id DESC LIMIT 1)
                     AS review_import,
-                r.session_id
+                r.session_id, r.tmux_session
              FROM runs r";
         let sql = format!("{select} {filter} ORDER BY r.started_at DESC, r.id DESC");
 
@@ -3483,6 +3483,7 @@ impl RunStore {
                 pr_closed: row.get(13)?,
                 review_import: row.get(14)?,
                 session_id: row.get(15)?,
+                tmux_session: row.get(16)?,
                 awaiting_reply: false,
                 awaiting_input,
                 state_age_secs: match last_event_age {
@@ -10613,6 +10614,25 @@ mod tests {
 
         assert_eq!(run.session_id.as_deref(), Some("sess-1"));
         assert!(!run.awaiting_reply, "only the overview loader sets it");
+    }
+
+    #[test]
+    fn overview_runs_carries_the_tmux_session() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let hosted = start_lane_with_pid(&store, "GH-7", None);
+        store.update_tmux_session(hosted, "tm-proj-gh-7").unwrap();
+        start_lane_with_pid(&store, "GH-8", None);
+
+        let runs = store.overview_runs().unwrap();
+        let session_of = |ticket: &str| {
+            runs.iter()
+                .find(|run| run.ticket == ticket)
+                .and_then(|run| run.tmux_session.clone())
+        };
+
+        assert_eq!(session_of("GH-7").as_deref(), Some("tm-proj-gh-7"));
+        assert_eq!(session_of("GH-8"), None, "a headless run has none");
     }
 
     #[test]

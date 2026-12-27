@@ -316,7 +316,7 @@ tm auth status
 | `tm runs reopen <ticket-or-run-id> [--kind <KIND>] [--to queued\|running\|blocked]` | Reopen a finished run (status `done`/`failed`/`interrupted`) so it's actionable again — clears `ended_at`/`pid`/`heartbeat_at` and moves `status` to `--to` (default `queued`); `--to blocked` is for repairing a run mislabeled `done` when it was actually blocked |
 | `tm runs register --kind <KIND> <KEY>` | Adopt (or start) a run for `<KEY>` under `<KIND>`, for a skill invoked directly rather than through `tm ticket audit`/`create` (no-op if `CLAUDE_CODE_SESSION_ID` is unset) |
 | `tm runs watch` | Live kanban board of every run, polling the local run db; `s` attaches to a run's session, `f`/`F` filter by kind/scope, and `Tab` switches to `tm overview` |
-| `tm overview` | Cross-project attention queue: one row per ticket with a run, most urgent first, under a per-project counts strip; `c` toggles lifecycle columns, `s` attaches, `v`/`L` show the run detail/log, `B` opens `tm board` for the row's repo in a new tmux window, `V`/`F`/`M`/`Space` review, fix and merge in the row's own repo, `Tab` switches to `tm runs watch` |
+| `tm overview [--json]` | Cross-project attention queue: one row per ticket with a run, most urgent first, under a per-project counts strip; `c` toggles lifecycle columns, `s` attaches, `v`/`L` show the run detail/log, `B` opens `tm board` for the row's repo in a new tmux window, `V`/`F`/`M`/`Space` review, fix and merge in the row's own repo, `Tab` switches to `tm runs watch`; `--json` prints the rows once for other tools (see "`tm overview --json`" below) |
 | `tm runs logs <ticket-or-run-id> [--kind <KIND>] [--tail <N>] [--follow] [--transcript]` | Print (`--tail`, default 200 lines) or follow (`--follow`, like `tail -f`) a run's detached-process log file, `--transcript` adds the agent's messages and tool calls, or an interactive run's Claude Code transcript as readable text |
 | `tm runs scrollback <KEY> [--window <NAME>]` | List a ticket's archived tmux scrollback (one line per window: captured-at, window, file), or print one window's newest archive. Written by `tm merge` and `tm work clean` just before they kill the ticket's session; see "Archived scrollback" below |
 | `tm work new <name> [branch] [--from base]` | Provision a lane's worktree (if missing) and start/attach its tmux session |
@@ -657,6 +657,75 @@ says why.
 #116). A project with autopilot on ends its strip line with its state, and
 the system header counts those projects. See "Running autopilot from the
 TUI" below.
+
+#### `tm overview --json`
+
+`tm overview --json` (GitHub issue #284) prints the overview's rows once as
+a JSON document and exits without opening the screen. Other tools can read
+each ticket's stage from it instead of re-deriving the stage from the run
+db. The screen and the JSON use the same loader, so a row's stage always
+matches what the screen shows, including needs input for a running lane
+waiting on a thatch chat reply.
+
+The command reads the local run db, runs `thatch chat` to read local chat
+state (one roster lookup plus two tail reads per running lane that has
+joined chat; none without `thatch` on `PATH`), and runs `git` for a
+worktree with no recorded repo root. It makes no network calls, so polling
+it every couple of seconds stays cheap.
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-27T18:10:02Z",
+  "rows": [
+    {
+      "scope": "github:jowi-dev/tskmstr",
+      "ticket": "GH-284",
+      "stage": "needs_input",
+      "stage_age_secs": 484,
+      "run_id": 489,
+      "run_status": "running",
+      "kind": "lane",
+      "tmux_session": "tm-jowi-dev-tskmstr-gh-284",
+      "worktree": "/home/jowi/Worktrees/tskmstr/gh-284",
+      "repo_root": "/home/jowi/Projects/tskmstr",
+      "pr_url": null,
+      "awaiting_reply": true
+    }
+  ]
+}
+```
+
+- `schema_version`: the format version, currently `1`. Adding a field
+  keeps the number; removing, renaming, or changing the meaning of a field
+  bumps it.
+- `generated_at`: when the rows were built, in UTC.
+- `rows`: one row per ticket, most urgent first, in the screen's queue
+  order.
+  - `scope`: the ticket's project, such as `github:owner/repo`.
+  - `ticket`: the ticket key.
+  - `stage`: one of `needs_input`, `awaiting_review`, `ready_to_merge`,
+    `needs_review`, `conflicted`, `stuck`, `running`, `not_started`. The
+    stages are described above. For now the overview reads only the run
+    db, so `--json` prints only `needs_input`, `awaiting_review`,
+    `needs_review`, `stuck`, and `running`. Today `needs_review` comes
+    from a run that finished with status `review`. The values
+    `ready_to_merge`, `conflicted`, and `not_started` are reserved. They
+    will appear once the overview reads tracker and PR signals.
+  - `stage_age_secs`: seconds the ticket has been in that stage, `0` when
+    unknown.
+  - `run_id`, `run_status`, `kind`: the run the stage came from, its status
+    as stored in the run db (such as `running` or `hibernated`), and its
+    kind (such as `lane` or `review-fix`).
+  - `tmux_session`: the tmux session that hosts the run, `null` for a
+    headless run.
+  - `worktree`: the run's worktree.
+  - `repo_root`: the main checkout of the ticket's repo, `null` when it
+    can't be resolved.
+  - `pr_url`: the newest PR URL any of the ticket's runs recorded.
+  - `awaiting_reply`: whether the run is waiting on a thatch chat reply.
+
+There is no watch or streaming mode; run the command again to refresh.
 
 ### `Interrupted` vs. `Failed`, and recovering a run
 

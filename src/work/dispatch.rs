@@ -2748,6 +2748,7 @@ mod tests {
             review_import: None,
             pr_closed: false,
             session_id: None,
+            tmux_session: None,
             awaiting_reply: false,
         };
 
