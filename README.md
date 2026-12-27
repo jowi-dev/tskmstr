@@ -1662,6 +1662,43 @@ memory sessions, and hibernated agents when they wake.
 - The `tm init` setup session runs in your own terminal and does not get
   these variables.
 
+### Giving each worktree its own environment values (`[work.worktree_env]`)
+
+Every worktree on a machine shares whatever the repo's devshell sets up,
+including the name of the test database. Two worktrees that run tests
+against the same database share its table locks, so one worktree's
+`TRUNCATE` can deadlock another worktree's insert. Give each worktree its
+own value instead:
+
+```toml
+[work.worktree_env]
+AXIOM_TEST_DATABASE_NAME = "axiom_test_{worktree_hash}"
+```
+
+When `tm work new` or `tm work run` creates a worktree, tm renders each
+template and appends one `export KEY='value'` line per entry to
+`.env.local.override` in the worktree. Have the repo's devshell source
+that file, and every command run in the worktree sees the values.
+
+- `{worktree_hash}` is the first 8 hex digits of the SHA-256 of the
+  worktree's absolute path, with symlinks resolved. A test setup can
+  compute the same value itself, for worktrees tm did not create:
+  `printf %s "$(git rev-parse --show-toplevel)" | sha256sum | cut -c1-8`.
+- `{worktree_name}` is the worktree directory's name, such as `gh-288`.
+  Any other `{...}` placeholder is a config error.
+- Keys must be shell variable names: letters, digits and `_`, not
+  starting with a digit.
+- `[work] worktree_env_file` writes to another file, relative to the
+  worktree root. It may not be absolute or contain `..`.
+- When git does not already ignore the file, tm adds it to the repo's
+  `.git/info/exclude`, so the worktree stays clean.
+- A repo-local entry overrides the global entry with the same key. The
+  other global entries still apply.
+- Worktrees that already exist, and worktrees made by `git worktree add`
+  or other tools, do not get the file. Something that uses the value, such
+  as a test database, has to be created under that name, and tm does not
+  drop it when the worktree is removed.
+
 ### Interactive-session hooks (`tm work hooks install --user`)
 
 `tm work run`'s lane worktrees get tm's telemetry hooks deployed fresh on
