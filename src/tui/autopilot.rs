@@ -253,6 +253,7 @@ mod tests {
             kind: Some("lane".to_string()),
             pr_url: None,
             worktree: None,
+            tmux_session: None,
             repo_root: root.map_or(RepoRoot::Unresolved, |r| {
                 RepoRoot::Recorded(PathBuf::from(r))
             }),

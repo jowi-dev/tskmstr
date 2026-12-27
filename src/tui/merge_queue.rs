@@ -661,6 +661,7 @@ mod tests {
             kind: Some("lane".to_string()),
             pr_url: None,
             worktree: None,
+            tmux_session: None,
             repo_root: RepoRoot::Recorded(PathBuf::from("/repos/r")),
             auto_review_round: None,
             review_import: None,

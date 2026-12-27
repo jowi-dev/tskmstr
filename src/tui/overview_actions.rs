@@ -291,6 +291,7 @@ mod tests {
             kind: Some("lane".to_string()),
             pr_url: Some(format!("https://github.com/{scope}/pull/1")),
             worktree: Some(format!("/wt/{ticket}")),
+            tmux_session: None,
             repo_root: RepoRoot::Recorded(root(scope)),
             auto_review_round: None,
             review_import: None,

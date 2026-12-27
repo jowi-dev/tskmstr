@@ -61,6 +61,9 @@ pub struct OverviewRun {
     /// See [`super::Run::session_id`]: the agent session id, which maps the
     /// run to its thatch chat name.
     pub session_id: Option<String>,
+    /// See [`super::Run::tmux_session`]: the tmux session hosting the run,
+    /// `None` for a headless run.
+    pub tmux_session: Option<String>,
     /// Whether the run's thatch chat session sent a message its recipient
     /// has not answered (GitHub issue #223, see
     /// [`crate::work::thatch_chat::awaiting_reply`]). Not stored: the
@@ -305,6 +308,9 @@ pub struct OverviewRow {
     pub pr_url: Option<String>,
     /// That run's worktree.
     pub worktree: Option<String>,
+    /// The tmux session hosting that run, `None` for a headless run or a
+    /// not-started row.
+    pub tmux_session: Option<String>,
     /// Where the row's actions run.
     pub repo_root: RepoRoot,
     /// The newest auto-review round detail any of the ticket's runs
@@ -373,6 +379,7 @@ pub fn join_rows(
                 kind: None,
                 pr_url: None,
                 worktree: None,
+                tmux_session: None,
                 repo_root: RepoRoot::Recorded(ready.repo_root.clone()),
                 auto_review_round: None,
                 review_import: None,
@@ -431,6 +438,7 @@ fn ticket_row(
         kind: Some(run.kind.clone()),
         pr_url: runs.iter().find_map(|run| run.pr_url.clone()),
         worktree: Some(run.worktree.clone()),
+        tmux_session: run.tmux_session.clone(),
         repo_root: resolve_repo_root(recorded_root, &run.worktree, from_worktree),
         auto_review_round: runs.iter().find_map(|run| run.auto_review_round.clone()),
         review_import: runs.iter().find_map(|run| run.review_import.clone()),
@@ -546,6 +554,7 @@ mod tests {
             review_import: None,
             pr_closed: false,
             session_id: None,
+            tmux_session: None,
             awaiting_reply: false,
         }
     }
@@ -1186,6 +1195,47 @@ mod tests {
     }
 
     #[test]
+    fn a_row_carries_its_winning_runs_tmux_session() {
+        // The newer audit run is done; the older lane is still live in its
+        // tmux session and needs input, so it stands for the ticket.
+        let audit = OverviewRun {
+            kind: "audit".to_string(),
+            tmux_session: Some("tm-proj-gh-1-audit".to_string()),
+            ..run(2, "GH-1", RunStatus::Done)
+        };
+        let lane = OverviewRun {
+            tmux_session: Some("tm-proj-gh-1".to_string()),
+            ..run(1, "GH-1", RunStatus::Hibernated)
+        };
+
+        let rows = join_rows(
+            &[audit, lane],
+            &TrackerSignals::default(),
+            600,
+            &no_worktree,
+        );
+
+        assert_eq!(rows[0].run_id, Some(1));
+        assert_eq!(rows[0].tmux_session.as_deref(), Some("tm-proj-gh-1"));
+    }
+
+    #[test]
+    fn a_not_started_row_has_no_tmux_session() {
+        let tracker = TrackerSignals {
+            ready: vec![ReadyTicket {
+                key: key("GH-5"),
+                repo_root: PathBuf::from("/src/proj"),
+            }],
+            ..TrackerSignals::default()
+        };
+
+        let rows = join_rows(&[], &tracker, 600, &no_worktree);
+
+        assert_eq!(rows[0].stage, Stage::NotStarted);
+        assert_eq!(rows[0].tmux_session, None);
+    }
+
+    #[test]
     fn a_row_resolving_no_repo_root_stays_visible() {
         let rows = join_rows(
             &[run(1, "GH-1", RunStatus::Failed)],
@@ -1234,6 +1284,7 @@ mod tests {
             kind: None,
             pr_url: None,
             worktree: None,
+            tmux_session: None,
             repo_root: RepoRoot::Unresolved,
             auto_review_round: None,
             review_import: None,
