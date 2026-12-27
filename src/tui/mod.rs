@@ -10,5 +10,6 @@ pub mod launcher;
 pub mod merge_queue;
 pub mod overview_actions;
 pub mod overview_loader;
+pub mod runs_loader;
 pub mod theme;
 pub mod ui;
