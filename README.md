@@ -1689,7 +1689,9 @@ that file, and every command run in the worktree sees the values.
 - Keys must be shell variable names: letters, digits and `_`, not
   starting with a digit.
 - `[work] worktree_env_file` writes to another file, relative to the
-  worktree root. It may not be absolute or contain `..`.
+  worktree root. It may not be absolute or contain `..`. tm refuses to
+  write to a symlink, so `.env.local` does not work: tm links it to the
+  main checkout's copy, and every worktree would read the same values.
 - When git does not already ignore the file, tm adds it to the repo's
   `.git/info/exclude`, so the worktree stays clean.
 - A repo-local entry overrides the global entry with the same key. The

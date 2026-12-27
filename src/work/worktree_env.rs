@@ -147,6 +147,8 @@ fn shell_quote(value: &str) -> String {
 /// Appends one `export KEY='value'` line per configured variable to
 /// `env.file` inside `wt_path`, keeping anything the file already holds.
 /// Returns the line to print, or `None` when no variables are configured.
+/// Fails without writing when `env.file` is a symlink, such as the
+/// `.env.local` link tm makes to the main checkout.
 pub fn write(wt_path: &Path, env: &WorktreeEnv) -> io::Result<Option<String>> {
     if env.vars.is_empty() {
         return Ok(None);
@@ -162,6 +164,18 @@ pub fn write(wt_path: &Path, env: &WorktreeEnv) -> io::Result<Option<String>> {
         .unwrap_or_default();
 
     let path = wt_path.join(&env.file);
+    // `provision_worktree` makes `.env.local` a symlink to the main
+    // checkout's copy. Appending through a symlink would write this
+    // worktree's values into a file other worktrees also read.
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(io::Error::other(format!(
+            "{} is a symlink, so other checkouts would read these values too; set `[work] worktree_env_file` to a file of its own",
+            env.file
+        )));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -319,6 +333,26 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&output.stdout), "it's $HOME");
+    }
+
+    #[test]
+    fn write_refuses_a_file_that_is_a_symlink() {
+        // provision_worktree links `.env.local` to the main checkout's copy.
+        // Appending through that link would put this worktree's values in
+        // the file every worktree shares.
+        let dir = tempdir().unwrap();
+        let shared = dir.path().join("main.env.local");
+        std::fs::write(&shared, "export A=1\n").unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        std::os::unix::fs::symlink(&shared, wt.join(".env.local")).unwrap();
+        let mut e = env(&[("V", "x")]);
+        e.file = ".env.local".to_string();
+
+        let err = write(&wt, &e).unwrap_err();
+
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "export A=1\n");
     }
 
     #[test]
