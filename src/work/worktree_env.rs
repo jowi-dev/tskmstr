@@ -148,7 +148,7 @@ fn shell_quote(value: &str) -> String {
 /// `env.file` inside `wt_path`, keeping anything the file already holds.
 /// Returns the line to print, or `None` when no variables are configured.
 /// Fails without writing when `env.file` is a symlink, such as the
-/// `.env.local` link tm makes to the main checkout.
+/// `.env.local` link tm makes to the main checkout, or when git tracks it.
 pub fn write(wt_path: &Path, env: &WorktreeEnv) -> io::Result<Option<String>> {
     if env.vars.is_empty() {
         return Ok(None);
@@ -173,6 +173,22 @@ pub fn write(wt_path: &Path, env: &WorktreeEnv) -> io::Result<Option<String>> {
     {
         return Err(io::Error::other(format!(
             "{} is a symlink, so other checkouts would read these values too; set `[work] worktree_env_file` to a file of its own",
+            env.file
+        )));
+    }
+    // `info/exclude` does not hide a tracked file, so appending to one
+    // would leave the worktree dirty and `tm work run` would refuse it.
+    // `ls-files --error-unmatch` exits 0 only for a tracked path.
+    let tracked = std::process::Command::new("git")
+        .arg("-C")
+        .arg(wt_path)
+        .args(["ls-files", "--error-unmatch", "--", &env.file])
+        .output()?
+        .status
+        .success();
+    if tracked {
+        return Err(io::Error::other(format!(
+            "git tracks {}, so writing to it would leave the worktree dirty; set `[work] worktree_env_file` to an untracked file",
             env.file
         )));
     }
@@ -353,6 +369,36 @@ mod tests {
 
         assert!(err.to_string().contains("symlink"), "{err}");
         assert_eq!(std::fs::read_to_string(&shared).unwrap(), "export A=1\n");
+    }
+
+    #[test]
+    fn write_refuses_a_file_git_tracks() {
+        // `info/exclude` cannot hide a tracked file, so appending to one
+        // leaves the worktree dirty and `tm work run` refuses to start.
+        let dir = tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join(DEFAULT_FILE), "# template\n").unwrap();
+        git(&["add", DEFAULT_FILE]);
+        git(&["commit", "-qm", "track the env file"]);
+
+        let err = write(dir.path(), &env(&[("V", "x")])).unwrap_err();
+
+        assert!(err.to_string().contains("tracked"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(DEFAULT_FILE)).unwrap(),
+            "# template\n"
+        );
     }
 
     #[test]

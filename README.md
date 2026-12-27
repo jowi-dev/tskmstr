@@ -1693,7 +1693,9 @@ that file, and every command run in the worktree sees the values.
   write to a symlink, so `.env.local` does not work: tm links it to the
   main checkout's copy, and every worktree would read the same values.
 - When git does not already ignore the file, tm adds it to the repo's
-  `.git/info/exclude`, so the worktree stays clean.
+  `.git/info/exclude`, so the worktree stays clean. An exclude entry
+  cannot hide a tracked file, so tm refuses to write to a file the repo
+  tracks and prints a warning instead.
 - A repo-local entry overrides the global entry with the same key. The
   other global entries still apply.
 - Worktrees that already exist, and worktrees made by `git worktree add`
