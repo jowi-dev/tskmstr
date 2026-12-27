@@ -3304,8 +3304,8 @@ fn run_runs(
 /// The local-only dependencies shared by `tm runs watch` and `tm overview`.
 /// `config` is the invoking repo's config when it loads; both views stay
 /// usable without one, like the rest of `tm runs`. `db_path` is where
-/// `store` lives: the overview's load thread opens its own connection there
-/// (GitHub issue #291).
+/// `store` lives: the overview's and the runs board's load threads each
+/// open their own connection there (GitHub issues #291 and #290).
 fn watch_deps(
     store: tskmstr::runs::RunStore,
     db_path: PathBuf,
@@ -3342,6 +3342,9 @@ fn watch_deps(
         autopilot: autopilot_deps(config, Vec::new()),
         admission: owned_admission(config, agent_runner_or_default(config)),
         thatch: chat_reader(),
+        runs_loader: Some(tskmstr::tui::runs_loader::RunsLoader::for_store(
+            db_path.clone(),
+        )),
         overview_loader: Some(tskmstr::tui::overview_loader::OverviewLoader::spawn(
             Box::new(move || {
                 Ok(tskmstr::tui::overview_loader::OverviewSource {

@@ -1384,6 +1384,10 @@ pub struct WatchDeps {
     /// #291). `None` loads on the event-loop thread through `store`,
     /// `thatch` and `repo_roots` above, as tests do.
     pub overview_loader: Option<crate::tui::overview_loader::OverviewLoader>,
+    /// Loads the runs board's cards on a worker thread (GitHub issue #290),
+    /// so a slow load never blocks key presses. `None` loads on the
+    /// event-loop thread instead, which tests use.
+    pub runs_loader: Option<crate::tui::runs_loader::RunsLoader>,
 }
 
 /// The autopilot host a board or overview runs (GitHub issue #116).
@@ -1607,6 +1611,11 @@ fn run_watch_loop(
             app = run_watch_cmds(next_app, cmds, &deps, &mut terminal, &mut launches);
         }
 
+        for msg in drain_runs(&deps) {
+            let (next_app, cmds) = update(app, msg);
+            app = run_watch_cmds(next_app, cmds, &deps, &mut terminal, &mut launches);
+        }
+
         for msg in drain_autopilot(&deps.autopilot) {
             let (next_app, cmds) = update(app, msg);
             app = run_watch_cmds(next_app, cmds, &deps, &mut terminal, &mut launches);
@@ -1789,12 +1798,33 @@ fn execute_watch(deps: &WatchDeps, cmd: Cmd) -> Vec<Msg> {
     }
 }
 
-/// Run `Cmd::LoadRuns` on the event-loop thread: [`load_run_cards`] as a
-/// [`Msg::RunsLoaded`] or [`Msg::RunsFailed`].
+/// Run `Cmd::LoadRuns`. With [`WatchDeps::runs_loader`] set, ask the
+/// worker thread for a load and return nothing: the cards arrive later
+/// through [`drain_runs`] (GitHub issue #290). Without one, load on this
+/// thread.
 fn load_runs(deps: &WatchDeps) -> Vec<Msg> {
-    match load_run_cards(&deps.store) {
-        Ok(cards) => vec![Msg::RunsLoaded(cards)],
-        Err(err) => vec![Msg::RunsFailed(err)],
+    if let Some(loader) = &deps.runs_loader {
+        loader.request();
+        return Vec::new();
+    }
+    vec![runs_load_msg(load_run_cards(&deps.store))]
+}
+
+/// Every runs load the worker finished since the last call, as
+/// [`Msg::RunsLoaded`] or [`Msg::RunsFailed`]. Called once per loop
+/// iteration; empty without a [`WatchDeps::runs_loader`].
+fn drain_runs(deps: &WatchDeps) -> Vec<Msg> {
+    deps.runs_loader
+        .as_ref()
+        .map(|loader| loader.drain().into_iter().map(runs_load_msg).collect())
+        .unwrap_or_default()
+}
+
+/// The [`Msg`] that reports one runs load.
+fn runs_load_msg(load: crate::tui::runs_loader::RunsLoad) -> Msg {
+    match load {
+        Ok(cards) => Msg::RunsLoaded(cards),
+        Err(err) => Msg::RunsFailed(err),
     }
 }
 
@@ -5314,6 +5344,7 @@ mod tests {
             autopilot: AutopilotDeps::default(),
             thatch: Box::new(crate::work::thatch_chat::FakeThatchRunner::missing()),
             overview_loader: None,
+            runs_loader: None,
         }
     }
 
@@ -5763,6 +5794,61 @@ mod tests {
             }
             other => panic!("expected RunsLoaded, got {other:?}"),
         }
+    }
+
+    /// GitHub issue #290: with a loader, `LoadRuns` only asks the worker
+    /// for a load, and [`drain_runs`] turns the finished load into
+    /// `RunsLoaded` on a later loop iteration.
+    #[test]
+    fn load_runs_with_a_loader_hands_the_load_to_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runs.db");
+        let store = crate::runs::RunStore::open(&path).unwrap();
+        store.start_run(&start_params("PROJ-1")).unwrap();
+        let deps = WatchDeps {
+            runs_loader: Some(crate::tui::runs_loader::RunsLoader::for_store(path)),
+            ..watch_deps(store)
+        };
+
+        assert!(execute_watch(&deps, Cmd::LoadRuns).is_empty());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let msgs = loop {
+            let msgs = drain_runs(&deps);
+            if !msgs.is_empty() {
+                break msgs;
+            }
+            assert!(std::time::Instant::now() < deadline, "no load arrived");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        match msgs.as_slice() {
+            [Msg::RunsLoaded(cards)] => assert_eq!(cards[0].ticket, "PROJ-1"),
+            other => panic!("expected RunsLoaded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drain_runs_reports_a_failed_load_as_runs_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::runs::RunStore::open(&dir.path().join("runs.db")).unwrap();
+        let deps = WatchDeps {
+            runs_loader: Some(crate::tui::runs_loader::RunsLoader::spawn(Box::new(|| {
+                Box::new(|| Err("boom".to_string()))
+            }))),
+            ..watch_deps(store)
+        };
+
+        execute_watch(&deps, Cmd::LoadRuns);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let msgs = loop {
+            let msgs = drain_runs(&deps);
+            if !msgs.is_empty() {
+                break msgs;
+            }
+            assert!(std::time::Instant::now() < deadline, "no load arrived");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(matches!(msgs.as_slice(), [Msg::RunsFailed(err)] if err == "boom"));
     }
 
     #[test]
