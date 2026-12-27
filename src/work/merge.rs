@@ -3123,8 +3123,6 @@ fn finish_ticket_runs(
     key: &str,
     out: &mut dyn Write,
 ) -> Result<(), MergeError> {
-    use crate::runs::{FinishRun, RunStatus};
-
     let Some(store) = deps.run_store else {
         return Ok(());
     };
@@ -3141,54 +3139,21 @@ fn finish_ticket_runs(
     if let Some(watch) = runs.iter().rev().find(|run| run.kind == "review-watch") {
         close_out_watch(store, watch.id, key, out)?;
     }
-    let live: Vec<_> = runs
-        .into_iter()
-        .filter(|run| {
-            matches!(
-                run.status,
-                RunStatus::Queued | RunStatus::Running | RunStatus::Hibernated
-            )
-        })
-        .collect();
-    if live.is_empty() {
-        return Ok(());
-    }
-
     let session = ticket_session_name(&deps.identity.session_slug(), key);
-    let inside_session = !matches!(
-        deps.tmux.current_session_name(),
-        Ok(ref current) if current.as_deref() != Some(session.as_str())
-    );
-    let done = FinishRun {
-        status: RunStatus::Done,
-        ..Default::default()
+    let stopper = crate::work::closed_lanes::AgentStopper {
+        tmux: deps.tmux,
+        kill_pid: deps.kill_pid,
+        pid_alive: &pid_alive,
     };
-    for run in live {
-        if let Err(err) = store.finish_run(run.id, &done) {
-            writeln!(
-                out,
-                "warning: failed to finish run {} ({} {key}): {err} (run: tm runs finish {} --status done)",
-                run.id, run.kind, run.id
-            )?;
-            continue;
-        }
-        writeln!(out, "finished run {} ({} {key}) as done", run.id, run.kind)?;
-        if run.status != RunStatus::Running {
-            continue;
-        }
-        let Some(pid) = run.pid.filter(|pid| pid_alive(*pid)) else {
-            continue;
-        };
-        if inside_session {
-            writeln!(
-                out,
-                "warning: run {} left its agent (pid {pid}) running; tm is running inside {session} (run: kill {pid} once you leave it)",
-                run.id
-            )?;
-        } else {
-            (deps.kill_pid)(pid);
-        }
-    }
+    crate::work::closed_lanes::finish_live_runs(
+        store,
+        &stopper,
+        &session,
+        key,
+        runs,
+        RunStatus::Done,
+        out,
+    )?;
     Ok(())
 }
 

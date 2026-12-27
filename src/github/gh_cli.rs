@@ -404,6 +404,18 @@ pub trait GhCli {
     /// [`GhCli::pr_review_threads`]'s doc comment.
     fn pr_state(&self, dir: &Path, number: u64) -> Result<PrLifecycle, GhError>;
 
+    /// The lifecycle state of the pull request whose head is `branch`
+    /// (`gh pr view <branch> --json state`), whatever its state: unlike
+    /// [`GhCli::pr_url_for_branch`], a merged or closed PR is found too. The
+    /// closed-PR sweep ([`crate::work::closed_lanes::sweep`]) uses it for a
+    /// live lane run that recorded its branch but no PR URL, since `tm pr
+    /// create` does not write the URL onto an interactive run. A branch
+    /// with no PR is a [`GhError::Command`].
+    ///
+    /// `dir` is an explicit repo root, same rationale as
+    /// [`GhCli::pr_review_threads`]'s doc comment.
+    fn pr_state_for_branch(&self, dir: &Path, branch: &str) -> Result<PrLifecycle, GhError>;
+
     /// The lifecycle, head commit, and per-check results of pull request
     /// `number` (`gh pr view <number> --json
     /// state,headRefOid,statusCheckRollup`).
@@ -1192,6 +1204,32 @@ const PR_VIEW_JSON_FIELDS: &str = "number,url,title,body,headRefName,baseRefName
 /// makes every call fail with `Unknown JSON field: "merged"`.
 const PR_STATE_JSON_FIELDS: &str = "state";
 
+/// The argument list [`GhCli::pr_state`] and [`GhCli::pr_state_for_branch`]
+/// pass to `gh`: `selector` is a PR number or a head branch, both of which
+/// `gh pr view` accepts.
+fn pr_state_args(selector: &str) -> [&str; 5] {
+    ["pr", "view", selector, "--json", PR_STATE_JSON_FIELDS]
+}
+
+/// Runs `gh pr view <selector> --json state` in `dir`: the shared body of
+/// [`GhCli::pr_state`] and [`GhCli::pr_state_for_branch`].
+fn view_pr_state(dir: &Path, selector: &str) -> Result<PrLifecycle, GhError> {
+    let output = Command::new("gh")
+        .args(pr_state_args(selector))
+        .current_dir(dir)
+        .output()
+        .map_err(|err| GhError::Spawn {
+            command: "gh pr view".to_string(),
+            message: err.to_string(),
+        })?;
+
+    interpret_pr_state_output(
+        output.status.code(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
 /// Fields requested from `gh pr view <number> --json` in
 /// [`GhCli::pr_checks`]; shared so the flag and [`RawPrChecks`]
 /// deserialization stay in lockstep.
@@ -1914,26 +1952,11 @@ impl GhCli for ShellGhCli {
     }
 
     fn pr_state(&self, dir: &Path, number: u64) -> Result<PrLifecycle, GhError> {
-        let output = Command::new("gh")
-            .args([
-                "pr",
-                "view",
-                &number.to_string(),
-                "--json",
-                PR_STATE_JSON_FIELDS,
-            ])
-            .current_dir(dir)
-            .output()
-            .map_err(|err| GhError::Spawn {
-                command: "gh pr view".to_string(),
-                message: err.to_string(),
-            })?;
+        view_pr_state(dir, &number.to_string())
+    }
 
-        interpret_pr_state_output(
-            output.status.code(),
-            &String::from_utf8_lossy(&output.stdout),
-            &String::from_utf8_lossy(&output.stderr),
-        )
+    fn pr_state_for_branch(&self, dir: &Path, branch: &str) -> Result<PrLifecycle, GhError> {
+        view_pr_state(dir, branch)
     }
 
     fn pr_checks(&self, dir: &Path, number: u64) -> Result<PrChecks, GhError> {
@@ -4581,6 +4604,8 @@ pub struct FakeGhCli {
     pr_reviews_calls: RefCell<Vec<u64>>,
     pr_state_results: RefCell<HashMap<u64, Result<PrLifecycle, GhError>>>,
     pr_state_calls: RefCell<Vec<u64>>,
+    pr_state_for_branch_results: RefCell<HashMap<String, Result<PrLifecycle, GhError>>>,
+    pr_state_for_branch_calls: RefCell<Vec<String>>,
     pr_checks_results: RefCell<HashMap<u64, Result<PrChecks, GhError>>>,
     pr_checks_sequences: RefCell<HashMap<u64, Vec<Result<PrChecks, GhError>>>>,
     pr_checks_calls: RefCell<Vec<u64>>,
@@ -4692,6 +4717,8 @@ impl Default for FakeGhCli {
             pr_reviews_calls: RefCell::new(Vec::new()),
             pr_state_results: RefCell::new(HashMap::new()),
             pr_state_calls: RefCell::new(Vec::new()),
+            pr_state_for_branch_results: RefCell::new(HashMap::new()),
+            pr_state_for_branch_calls: RefCell::new(Vec::new()),
             pr_checks_results: RefCell::new(HashMap::new()),
             pr_checks_sequences: RefCell::new(HashMap::new()),
             pr_checks_calls: RefCell::new(Vec::new()),
@@ -4886,6 +4913,25 @@ impl FakeGhCli {
     /// The pull request numbers passed to `pr_state`, in call order.
     pub fn pr_state_calls(&self) -> Vec<u64> {
         self.pr_state_calls.borrow().clone()
+    }
+
+    /// Set the result `pr_state_for_branch` will return for `branch`. An
+    /// unconfigured branch returns `Ok(PrLifecycle::Open)`, like
+    /// [`FakeGhCli::with_pr_state`].
+    pub fn with_pr_state_for_branch(
+        self,
+        branch: &str,
+        result: Result<PrLifecycle, GhError>,
+    ) -> Self {
+        self.pr_state_for_branch_results
+            .borrow_mut()
+            .insert(branch.to_string(), result);
+        self
+    }
+
+    /// The branches passed to `pr_state_for_branch`, in call order.
+    pub fn pr_state_for_branch_calls(&self) -> Vec<String> {
+        self.pr_state_for_branch_calls.borrow().clone()
     }
 
     /// Set the result `pr_checks` will return for pull request `number`.
@@ -5456,6 +5502,16 @@ impl GhCli for FakeGhCli {
     fn pr_state(&self, _dir: &Path, number: u64) -> Result<PrLifecycle, GhError> {
         self.pr_state_calls.borrow_mut().push(number);
         match self.pr_state_results.borrow().get(&number) {
+            Some(result) => result.clone(),
+            None => Ok(PrLifecycle::Open),
+        }
+    }
+
+    fn pr_state_for_branch(&self, _dir: &Path, branch: &str) -> Result<PrLifecycle, GhError> {
+        self.pr_state_for_branch_calls
+            .borrow_mut()
+            .push(branch.to_string());
+        match self.pr_state_for_branch_results.borrow().get(branch) {
             Some(result) => result.clone(),
             None => Ok(PrLifecycle::Open),
         }
@@ -7201,6 +7257,33 @@ mod tests {
         assert_eq!(
             PR_LIST_ALL_JSON_FIELDS,
             "number,headRefName,headRefOid,baseRefName,state,updatedAt"
+        );
+    }
+
+    #[test]
+    fn pr_state_args_view_the_selector_with_only_the_state_field() {
+        assert_eq!(
+            pr_state_args("me/gh-7-work"),
+            ["pr", "view", "me/gh-7-work", "--json", "state"]
+        );
+    }
+
+    #[test]
+    fn fake_gh_cli_returns_configured_pr_state_for_branch() {
+        let fake = FakeGhCli::new().with_pr_state_for_branch("me/gh-7", Ok(PrLifecycle::Merged));
+        assert_eq!(
+            fake.pr_state_for_branch(Path::new("/repo"), "me/gh-7")
+                .unwrap(),
+            PrLifecycle::Merged
+        );
+        assert_eq!(
+            fake.pr_state_for_branch(Path::new("/repo"), "me/other")
+                .unwrap(),
+            PrLifecycle::Open
+        );
+        assert_eq!(
+            fake.pr_state_for_branch_calls(),
+            vec!["me/gh-7", "me/other"]
         );
     }
 

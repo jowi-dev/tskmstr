@@ -520,6 +520,16 @@ impl tskmstr::cli::dispatch::ScopeTicker for RealScopeTicker<'_> {
             repo_dir,
             launcher: &ci_launcher,
         };
+        let closed = tskmstr::work::closed_lanes::SweepDeps {
+            store: self.store,
+            gh: &gh,
+            repo_dir,
+            stopper: tskmstr::work::closed_lanes::AgentStopper {
+                tmux: &tskmstr::work::tmux::ShellTmuxOps,
+                kill_pid: &tskmstr::runs::pid::kill_pid,
+                pid_alive: &tskmstr::runs::pid::pid_alive,
+            },
+        };
         let merge_launcher = tskmstr::work::dispatch::CommandAutoMergeLauncher {
             program: self.current_exe.clone(),
             cwd: repo_dir.to_path_buf(),
@@ -556,6 +566,7 @@ impl tskmstr::cli::dispatch::ScopeTicker for RealScopeTicker<'_> {
             }),
             merge: Some(&merge),
             chat_wake: Some(&wake),
+            closed_lanes: Some(&closed),
         };
         let cfg = tskmstr::work::dispatch::TickConfig {
             scope,
@@ -3469,6 +3480,16 @@ impl AutopilotTicker {
             repo_dir: &target.repo_root,
             launcher: &ci_launcher,
         };
+        let closed = tskmstr::work::closed_lanes::SweepDeps {
+            store: &store,
+            gh: &gh,
+            repo_dir: &target.repo_root,
+            stopper: tskmstr::work::closed_lanes::AgentStopper {
+                tmux: &tskmstr::work::tmux::ShellTmuxOps,
+                kill_pid: &tskmstr::runs::pid::kill_pid,
+                pid_alive: &tskmstr::runs::pid::pid_alive,
+            },
+        };
         let merge_launcher = dispatch::CommandAutoMergeLauncher {
             program: launcher.program.clone(),
             cwd: target.repo_root.clone(),
@@ -3505,6 +3526,7 @@ impl AutopilotTicker {
             }),
             merge: Some(&merge),
             chat_wake: Some(&wake),
+            closed_lanes: Some(&closed),
         };
         let cfg = dispatch::TickConfig {
             scope: &scope,

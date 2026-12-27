@@ -9,7 +9,12 @@
 //!
 //! In order, a tick:
 //!
-//! 1. Takes the scope lock, or returns [`Skip::Locked`].
+//! 1. Takes the scope lock, or returns [`Skip::Locked`]. Then runs the
+//!    closed-PR sweep ([`closed_lanes::sweep`], GitHub issue #283), also
+//!    when autopilot is off: each live lane run whose PR was merged or closed
+//!    outside `tm merge` is finished with the ticket's other live runs, and
+//!    their agents are stopped. It runs before anything reads the runs, so
+//!    a lane it finishes frees its `max_lanes` slot this tick.
 //! 2. Reads the scope's autopilot flag from runs.db, or returns
 //!    [`Skip::Disabled`]. Otherwise stamps the scope's `last_tick_at`, which
 //!    `tm dispatch status` shows.
@@ -82,6 +87,7 @@ use crate::work::auto_merge::{self, AutoMergeAction};
 use crate::work::auto_review::RoundVerdict;
 use crate::work::chat_wake;
 use crate::work::ci_fix::{self, CiFixAction};
+use crate::work::closed_lanes::{self, ClosedLaneAction};
 use crate::work::detach::DetachSpawner;
 use crate::work::notify::{self, Notifier};
 
@@ -407,6 +413,9 @@ pub struct TickDeps<'a> {
     /// `None` wakes nothing, whatever [`TickConfig::wake_on_chat_mail`]
     /// says.
     pub chat_wake: Option<&'a chat_wake::WakeDeps<'a>>,
+    /// What the closed-PR sweep reads PR states with and stops agents
+    /// through (GitHub issue #283). `None` runs no sweep.
+    pub closed_lanes: Option<&'a closed_lanes::SweepDeps<'a>>,
 }
 
 /// Why a tick did nothing at all.
@@ -560,6 +569,9 @@ pub struct TickReport {
     pub auto_merges: Vec<AutoMergeAction>,
     /// The idle lanes the chat wake typed a prompt into.
     pub chat_wakes: Vec<chat_wake::ChatWake>,
+    /// What the closed-PR sweep did: the tickets whose lane PR was merged
+    /// or closed, with the runs it finished, and the PRs it could not read.
+    pub closed_lanes: Vec<ClosedLaneAction>,
 }
 
 /// Errors that stop a tick outright.
@@ -589,11 +601,19 @@ pub fn tick(deps: &TickDeps, cfg: &TickConfig) -> Result<TickReport, DispatchErr
     let Some(_guard) = deps.lock.try_lock(cfg.scope)? else {
         return Ok(skipped(Skip::Locked));
     };
+    // Before anything reads the scope's runs: a lane finished here frees
+    // its `max_lanes` slot this tick. Runs with autopilot off too: a run
+    // left live by a merge misreports the board either way.
+    let closed = match deps.closed_lanes {
+        Some(closed) => closed_lanes::sweep(closed, &deps.store.overview_runs()?, cfg.scope)?,
+        None => Vec::new(),
+    };
     if !deps.store.autopilot_enabled(cfg.scope)? {
         // The operator's own queued merges drain with autopilot off, so a
         // failed automerge still notifies; the other notices wait for
         // autopilot.
         let mut report = skipped(Skip::Disabled);
+        report.closed_lanes = closed;
         if let Some(merge) = deps.merge {
             let runs = deps.store.overview_runs()?;
             report.auto_merges = auto_merge::sweep(merge, &runs, cfg.scope, AutoMerge::Off)?;
@@ -629,7 +649,10 @@ pub fn tick(deps: &TickDeps, cfg: &TickConfig) -> Result<TickReport, DispatchErr
         (outside_epic, std::cmp::Reverse(c.unblocks))
     });
 
-    let mut report = TickReport::default();
+    let mut report = TickReport {
+        closed_lanes: closed,
+        ..TickReport::default()
+    };
     let mut refused_ticket = None;
     let mut running = deps.store.running_lane_tickets(cfg.scope)?;
     for candidate in queue {
@@ -1080,6 +1103,9 @@ mod tests {
         wake_on_chat_mail: bool,
         tmux: crate::work::tmux::FakeTmuxOps,
         thatch: crate::work::thatch_chat::FakeThatchRunner,
+        /// Answers the closed-PR sweep's PR state reads; `None` runs no
+        /// sweep.
+        closed_gh: Option<crate::github::gh_cli::FakeGhCli>,
     }
 
     impl Fixture {
@@ -1111,6 +1137,7 @@ mod tests {
                 wake_on_chat_mail: true,
                 tmux: crate::work::tmux::FakeTmuxOps::new(),
                 thatch: crate::work::thatch_chat::FakeThatchRunner::missing(),
+                closed_gh: None,
             }
         }
 
@@ -1177,6 +1204,16 @@ mod tests {
                 tmux: &self.tmux,
                 thatch: &self.thatch,
             };
+            let closed = self.closed_gh.as_ref().map(|gh| closed_lanes::SweepDeps {
+                store: &self.store,
+                gh,
+                repo_dir: Path::new("/repo"),
+                stopper: closed_lanes::AgentStopper {
+                    tmux: &self.tmux,
+                    kill_pid: &|_| {},
+                    pid_alive: &|_| false,
+                },
+            });
             let deps = TickDeps {
                 store: &self.store,
                 lock: &lock,
@@ -1190,6 +1227,7 @@ mod tests {
                 base_watch: (!self.bases.is_empty()).then_some(&watch),
                 merge,
                 chat_wake: Some(&wake),
+                closed_lanes: closed.as_ref(),
             };
             let cfg = TickConfig {
                 scope: SCOPE,
@@ -1619,6 +1657,80 @@ mod tests {
         fx.tick_with_sweeps(&[], &launcher, None, Some(&merge));
 
         assert_eq!(*merge_launcher.0.borrow(), vec!["GH-1"]);
+    }
+
+    /// A live lane run for `ticket` that recorded PR number 7's URL.
+    fn live_lane_with_pr(store: &RunStore, ticket: &str) -> i64 {
+        let lane = start(store, ticket, "lane");
+        finish(
+            store,
+            lane,
+            RunStatus::Done,
+            Some("https://github.com/o/r/pull/7"),
+        );
+        store.reopen_run(lane, RunStatus::Running).unwrap();
+        lane
+    }
+
+    #[test]
+    fn a_lane_whose_pr_merged_is_finished_and_frees_its_lane_slot() {
+        let mut fx = Fixture::new();
+        fx.max_lanes = 1;
+        let lane = live_lane_with_pr(&fx.store, "GH-1");
+        fx.closed_gh = Some(
+            crate::github::gh_cli::FakeGhCli::new()
+                .with_pr_state(7, Ok(crate::github::gh_cli::PrLifecycle::Merged)),
+        );
+        let launcher = FakeLauncher::new(&fx.store);
+
+        let report = fx.tick(&[ready("GH-2", 0)], &launcher);
+
+        let run = fx.store.run_by_id(lane).unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Done);
+        assert!(
+            matches!(
+                &report.closed_lanes[..],
+                [closed_lanes::ClosedLaneAction::Finished { ticket, .. }] if ticket == "GH-1"
+            ),
+            "{:?}",
+            report.closed_lanes
+        );
+        assert_eq!(launcher.tickets(), vec!["GH-2"]);
+    }
+
+    #[test]
+    fn with_autopilot_off_a_lane_whose_pr_merged_is_still_finished() {
+        let mut fx = Fixture::new();
+        fx.store.set_autopilot(SCOPE, false).unwrap();
+        let lane = live_lane_with_pr(&fx.store, "GH-1");
+        fx.closed_gh = Some(
+            crate::github::gh_cli::FakeGhCli::new()
+                .with_pr_state(7, Ok(crate::github::gh_cli::PrLifecycle::Merged)),
+        );
+        let launcher = FakeLauncher::new(&fx.store);
+
+        let report = fx.tick(&[], &launcher);
+
+        assert_eq!(report.skipped, Some(Skip::Disabled));
+        let run = fx.store.run_by_id(lane).unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Done);
+        assert_eq!(report.closed_lanes.len(), 1);
+    }
+
+    #[test]
+    fn a_lane_whose_pr_is_open_keeps_its_slot() {
+        let mut fx = Fixture::new();
+        fx.max_lanes = 1;
+        let lane = live_lane_with_pr(&fx.store, "GH-1");
+        fx.closed_gh = Some(crate::github::gh_cli::FakeGhCli::new());
+        let launcher = FakeLauncher::new(&fx.store);
+
+        let report = fx.tick(&[ready("GH-2", 0)], &launcher);
+
+        let run = fx.store.run_by_id(lane).unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Running);
+        assert!(report.closed_lanes.is_empty());
+        assert!(launcher.tickets().is_empty());
     }
 
     #[test]

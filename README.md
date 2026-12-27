@@ -335,6 +335,14 @@ agree with. Stalled tickets are listed but never moved. The full drift
 matrix (every hook, every bypass path) is in
 `docs/plans/gh-80-status-drift.md`.
 
+A done ticket whose lane run is still live after its PR merged is listed
+as `PR merged, lane run still live`. This happens when the merge closed the
+ticket. `--fix` does not touch it. An open ticket in the same state is
+listed as `PR merged, ticket not done`, with the live run in its run
+column, and `--fix` moves it as usual. The dispatcher finishes such runs on its next tick (see
+"Autopilot dispatcher"); with the dispatcher off, end the run with `tm runs finish
+<id> --status done`.
+
 ## Usage snapshots (`tm usage`)
 
 The usage gate reads each agent's latest 5-hour and 7-day utilization from
@@ -1257,6 +1265,20 @@ it. A tick:
    `~/.local/share/tskmstr/dispatch/` when `XDG_RUNTIME_DIR` is unset. If
    another host holds it, the tick is skipped. Two hosts therefore never
    launch the same ticket.
+
+   Next it **finishes lane runs whose PR was merged or closed** outside
+   `tm merge` (GitHub issue #283). For each live lane run in the scope it
+   asks `gh` for its PR's state, by the run's recorded PR number or else
+   its branch. For a merged PR, the ticket's live runs are marked `done`.
+   For a closed PR, they are marked `interrupted`. Either way the lane run
+   gets a `pr_closed` event, and each running agent is stopped by the
+   rules `tm merge` uses. An open PR changes nothing. The ticket's status,
+   tmux session, and worktree are left alone. The step runs before the
+   tick counts running lanes, so a lane it finishes frees its `max_lanes`
+   slot. It also runs in a tick of a scope whose autopilot is off, but
+   `tm dispatch tick --all` visits such a scope only when it has queued
+   merges, so with autopilot off `tm drift` is what shows these runs. It
+   costs one `gh` call per live lane run per tick.
 2. **Reads the scope's autopilot flag** from runs.db's `autopilot` table.
    It is off until a host turns it on. A tick that gets past this step
    stamps the scope's `last_tick_at`, which `tm dispatch status` shows.

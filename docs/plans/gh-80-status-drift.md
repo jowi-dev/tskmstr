@@ -50,12 +50,13 @@ Path → status the ticket should reach → what actually happens.
 `(ticket status category, latest lane run status, PR lifecycle)`. It checks
 these rules in severity order:
 
+0. ticket done-category, latest lane run live (`queued`/`running`/`hibernated`), and PR merged → `MergedRunLive` (no fix: finish the run with `tm runs finish`; the dispatcher's closed-PR sweep does this on its own, #283). This is the only finding a done ticket gets. An open ticket in the same state matches rule 1 instead, so `--fix` still moves it; the listing's run column shows the live run. `tm drift` also checks tickets the open-ticket search misses, through their live lane runs, since a closing keyword closes the issue on merge
 1. PR merged, ticket not done → `MergedNotDone` (fix: `status_on_merge`, else `Done`)
 2. ticket new-category and (PR open, or run `done`/`review`) → `FinishedStillNew` (fix: `status_on_pr`, else `In Review`)
 3. ticket new-category and run `running`/`hibernated` → `RunningStillNew` (fix: `status_on_run_start`, else `In Progress`)
 4. ticket in progress, no live run (`queued`/`running`/`hibernated`), no open PR, latest run started more than `--stall-hours` ago (default 24) → `Blocked` when that run is `blocked` (it escalated to a human and has ended, #277), otherwise `Stalled` (no fix for either)
 
-A done-category ticket never drifts. A ticket with no runs has no age, so it
+A done-category ticket drifts only by rule 0. A ticket with no runs has no age, so it
 is never reported as stalled.
 
 **Projects.** Lanes are configured in each repo's own `.tskmstr.toml`, so

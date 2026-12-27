@@ -32,6 +32,7 @@ use crate::config::{BackendIdentity, BackendIdentityResolver, Config, compatible
 use crate::runs::{AutopilotScope, RunStatus, RunStore, RunStoreError};
 use crate::work::auto_merge::{AUTO_MERGE_KIND, AutoMergeAction};
 use crate::work::ci_fix::CiFixAction;
+use crate::work::closed_lanes::ClosedLaneAction;
 use crate::work::dispatch::{LaneChoice, Skip, TickReport, dispatch_state};
 
 /// Which scopes a `tm dispatch` command acts on.
@@ -225,6 +226,7 @@ fn tick_json(scope: &str, outcome: &TickOutcome) -> serde_json::Value {
                 "ticket": wake.ticket,
                 "run_id": wake.run_id,
             })).collect::<Vec<_>>(),
+            "closed_lanes": report.closed_lanes.iter().map(closed_lane_json).collect::<Vec<_>>(),
             "error": null,
         }),
         TickOutcome::Failed(err) => json!({
@@ -237,8 +239,66 @@ fn tick_json(scope: &str, outcome: &TickOutcome) -> serde_json::Value {
             "ci_fixes": [],
             "auto_merges": [],
             "chat_wakes": [],
+            "closed_lanes": [],
             "error": err,
         }),
+    }
+}
+
+/// One closed-PR sweep action as `tm dispatch tick --json` reports it.
+fn closed_lane_json(action: &ClosedLaneAction) -> serde_json::Value {
+    match action {
+        ClosedLaneAction::Finished {
+            ticket,
+            reason,
+            status,
+            runs,
+            warnings,
+        } => json!({
+            "ticket": ticket,
+            "action": "finished",
+            "reason": reason,
+            "status": status.as_str(),
+            "runs": runs,
+            "warnings": warnings,
+            "error": null,
+        }),
+        ClosedLaneAction::CheckFailed { ticket, error } => json!({
+            "ticket": ticket,
+            "action": "pr_unavailable",
+            "reason": null,
+            "status": null,
+            "runs": [],
+            "warnings": [],
+            "error": error,
+        }),
+    }
+}
+
+/// The `tm dispatch tick` lines for one closed-PR sweep action: what it
+/// finished, then each warning.
+fn closed_lane_lines(action: &ClosedLaneAction) -> Vec<String> {
+    match action {
+        ClosedLaneAction::Finished {
+            ticket,
+            reason,
+            status,
+            runs,
+            warnings,
+        } => {
+            let ids: Vec<String> = runs.iter().map(ToString::to_string).collect();
+            let noun = if runs.len() == 1 { "run" } else { "runs" };
+            let mut lines = vec![format!(
+                "{ticket} PR {reason}: finished {noun} {} as {}",
+                ids.join(", "),
+                status.as_str()
+            )];
+            lines.extend(warnings.iter().map(|warning| format!("warning: {warning}")));
+            lines
+        }
+        ClosedLaneAction::CheckFailed { ticket, error } => {
+            vec![format!("{ticket} PR state unavailable: {error}")]
+        }
     }
 }
 
@@ -337,6 +397,11 @@ fn write_tick_text(scope: &str, outcome: &TickOutcome, out: &mut dyn Write) -> i
         TickOutcome::Failed(err) => return writeln!(out, "{scope}: error: {err}"),
         TickOutcome::Ran(report) => report,
     };
+    for action in &report.closed_lanes {
+        for line in closed_lane_lines(action) {
+            writeln!(out, "{scope}: {line}")?;
+        }
+    }
     match report.skipped {
         Some(Skip::Locked) => {
             return writeln!(out, "{scope}: skipped: another host is ticking this scope");
@@ -809,6 +874,19 @@ mod tests {
                 run_id: 41,
                 ticket: "GH-9".to_string(),
             }],
+            closed_lanes: vec![
+                ClosedLaneAction::Finished {
+                    ticket: "GH-12".to_string(),
+                    reason: "merged",
+                    status: RunStatus::Done,
+                    runs: vec![50, 51],
+                    warnings: vec!["run 50 left its agent (pid 7) running".to_string()],
+                },
+                ClosedLaneAction::CheckFailed {
+                    ticket: "GH-13".to_string(),
+                    error: "no pull requests found".to_string(),
+                },
+            ],
         }
     }
 
@@ -843,7 +921,10 @@ mod tests {
         assert!(!ok);
         assert_eq!(
             out,
-            "github:o/one: launched GH-1 in lane backend on claude\n\
+            "github:o/one: GH-12 PR merged: finished runs 50, 51 as done\n\
+             github:o/one: warning: run 50 left its agent (pid 7) running\n\
+             github:o/one: GH-13 PR state unavailable: no pull requests found\n\
+             github:o/one: launched GH-1 in lane backend on claude\n\
              github:o/one: launched GH-2 in lane backend on opencode (stacked on gh-1-branch)\n\
              github:o/one: not launching: 2 lanes running (GH-7, GH-8), [dispatch] max_lanes is 2\n\
              github:o/one: ci-fix GH-3 started (abc1234)\n\
@@ -912,6 +993,36 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_tick_still_prints_its_closed_lanes() {
+        let ticker = CannedTicker {
+            reports: vec![(
+                ONE,
+                Ok(TickReport {
+                    skipped: Some(Skip::Disabled),
+                    closed_lanes: vec![ClosedLaneAction::Finished {
+                        ticket: "GH-3".to_string(),
+                        reason: "closed",
+                        status: RunStatus::Interrupted,
+                        runs: vec![8],
+                        warnings: Vec::new(),
+                    }],
+                    ..TickReport::default()
+                }),
+            )],
+            calls: RefCell::new(Vec::new()),
+        };
+        let out = text(|out| {
+            tick(&[target(ONE, Some("/r"))], &ticker, false, out).unwrap();
+        });
+
+        assert_eq!(
+            out,
+            "github:o/one: GH-3 PR closed: finished run 8 as interrupted\n\
+             github:o/one: skipped: autopilot is off\n"
+        );
+    }
+
+    #[test]
     fn tick_with_no_targets_says_so() {
         let ticker = CannedTicker {
             reports: Vec::new(),
@@ -961,6 +1072,10 @@ mod tests {
                         {"ticket": "GH-11", "action": "prs_unavailable", "sha": null, "run_id": null, "error": "rate limited"},
                     ],
                     "chat_wakes": [{"ticket": "GH-9", "run_id": 41}],
+                    "closed_lanes": [
+                        {"ticket": "GH-12", "action": "finished", "reason": "merged", "status": "done", "runs": [50, 51], "warnings": ["run 50 left its agent (pid 7) running"], "error": null},
+                        {"ticket": "GH-13", "action": "pr_unavailable", "reason": null, "status": null, "runs": [], "warnings": [], "error": "no pull requests found"},
+                    ],
                     "error": null,
                 },
                 {
@@ -973,6 +1088,7 @@ mod tests {
                     "ci_fixes": [],
                     "auto_merges": [],
                     "chat_wakes": [],
+                    "closed_lanes": [],
                     "error": "no repo recorded for github:o/two; run `tm dispatch on` inside it once",
                 },
             ])
@@ -1062,6 +1178,7 @@ mod tests {
                 base_watch: None,
                 merge: None,
                 chat_wake: None,
+                closed_lanes: None,
             };
             let lanes = [LaneChoice {
                 name: "backend".to_string(),

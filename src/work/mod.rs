@@ -14,6 +14,7 @@ pub mod bugbot;
 pub mod build_slots;
 pub mod chat_wake;
 pub mod ci_fix;
+pub mod closed_lanes;
 pub mod comment_store;
 pub mod coordinator;
 pub mod copy_dirs;
