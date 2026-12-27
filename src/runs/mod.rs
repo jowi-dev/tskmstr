@@ -854,6 +854,47 @@ pub struct ReapedRun {
     pub reason: ReapReason,
 }
 
+/// The statuses a run never leaves on its own, quoted for an SQL `IN`
+/// list. [`RunStore::list_runs`] sorts them after every other status, and
+/// [`RunStore::watch_runs`] limits how many of them it loads.
+const FINISHED_STATUSES: &str = "'done', 'failed', 'interrupted'";
+
+/// The `SELECT ... FROM runs r` that [`RunStore::query_run_summaries`]
+/// maps to a [`RunSummary`]; callers append a `WHERE` and
+/// [`RUN_SUMMARY_ORDER`].
+const RUN_SUMMARY_SELECT: &str = "SELECT
+                r.id,
+                r.ticket,
+                r.lane,
+                r.kind,
+                r.status,
+                CAST((julianday('now') - julianday(r.started_at)) * 86400 AS INTEGER) AS age_secs,
+                CASE WHEN r.ended_at IS NULL THEN
+                    CAST((julianday('now') - julianday(COALESCE(r.heartbeat_at, r.started_at))) * 86400 AS INTEGER)
+                ELSE NULL END AS heartbeat_age_secs,
+                (SELECT e.kind FROM run_events e WHERE e.run_id = r.id ORDER BY e.at DESC, e.id DESC LIMIT 1) AS last_event_kind,
+                (SELECT CAST((julianday('now') - julianday(e.at)) * 86400 AS INTEGER)
+                    FROM run_events e WHERE e.run_id = r.id ORDER BY e.at DESC, e.id DESC LIMIT 1) AS last_event_age_secs,
+                r.scope,
+                r.mem_current_bytes,
+                r.mem_peak_bytes,
+                CAST((julianday('now') - julianday(r.ended_at)) * 86400 AS INTEGER) AS ended_age_secs
+             FROM runs r";
+
+/// [`RunStore::list_runs`]'s order: unfinished runs first, then finished
+/// ones, newest start first within each group.
+const RUN_SUMMARY_ORDER: &str = "ORDER BY
+                CASE r.status WHEN 'done' THEN 1 WHEN 'failed' THEN 1 WHEN 'interrupted' THEN 1 ELSE 0 END ASC,
+                r.started_at DESC";
+
+/// How far back `tm runs watch` loads finished runs: one week, like
+/// `tm overview`'s window (GitHub issue #290).
+pub const WATCH_FINISHED_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// The most finished runs `tm runs watch` loads, newest first, so a busy
+/// week still costs a bounded load (GitHub issue #290).
+pub const WATCH_FINISHED_LIMIT: usize = 200;
+
 /// A single row from [`RunStore::list_runs`], with ages precomputed in SQL.
 #[derive(Debug, Clone)]
 pub struct RunSummary {
@@ -1312,13 +1353,16 @@ pub fn latest_checklist(events: &[RunEvent]) -> Option<ChecklistState> {
         .iter()
         .rev()
         .filter(|event| event.kind == "checklist")
-        .find_map(|event| {
-            let detail = event.detail.as_deref()?;
-            let parsed: ChecklistDetail = serde_json::from_str(detail).ok()?;
-            Some(ChecklistState {
-                items: parsed.items,
-            })
-        })
+        .find_map(|event| parse_checklist(event.detail.as_deref()?))
+}
+
+/// Parse a `checklist` event's `detail`, or `None` when it is not the
+/// documented shape (see [`latest_checklist`]).
+fn parse_checklist(detail: &str) -> Option<ChecklistState> {
+    let parsed: ChecklistDetail = serde_json::from_str(detail).ok()?;
+    Some(ChecklistState {
+        items: parsed.items,
+    })
 }
 
 /// Per-model token/cost usage, as reported verbatim in a `claude -p`
@@ -2671,32 +2715,94 @@ impl RunStore {
         scope: Option<&str>,
         kind: Option<&str>,
     ) -> Result<Vec<RunSummary>, RunStoreError> {
-        let sql = "SELECT
-                r.id,
-                r.ticket,
-                r.lane,
-                r.kind,
-                r.status,
-                CAST((julianday('now') - julianday(r.started_at)) * 86400 AS INTEGER) AS age_secs,
-                CASE WHEN r.ended_at IS NULL THEN
-                    CAST((julianday('now') - julianday(COALESCE(r.heartbeat_at, r.started_at))) * 86400 AS INTEGER)
-                ELSE NULL END AS heartbeat_age_secs,
-                (SELECT e.kind FROM run_events e WHERE e.run_id = r.id ORDER BY e.at DESC, e.id DESC LIMIT 1) AS last_event_kind,
-                (SELECT CAST((julianday('now') - julianday(e.at)) * 86400 AS INTEGER)
-                    FROM run_events e WHERE e.run_id = r.id ORDER BY e.at DESC, e.id DESC LIMIT 1) AS last_event_age_secs,
-                r.scope,
-                r.mem_current_bytes,
-                r.mem_peak_bytes,
-                CAST((julianday('now') - julianday(r.ended_at)) * 86400 AS INTEGER) AS ended_age_secs
-             FROM runs r
+        let sql = format!(
+            "{RUN_SUMMARY_SELECT}
              WHERE (?1 IS NULL OR r.kind = ?1)
                 AND (?2 IS NULL OR r.scope = ?2)
-             ORDER BY
-                CASE r.status WHEN 'done' THEN 1 WHEN 'failed' THEN 1 WHEN 'interrupted' THEN 1 ELSE 0 END ASC,
-                r.started_at DESC";
+             {RUN_SUMMARY_ORDER}"
+        );
+        self.query_run_summaries(&sql, params![kind, scope])
+    }
 
+    /// The runs `tm runs watch` shows (GitHub issue #290), ordered like
+    /// [`RunStore::list_runs`]: every run that has not finished (any status
+    /// but done, failed or interrupted, however old), plus the newest
+    /// `finished_limit` finished runs that ended (or started, if they never
+    /// recorded an end) within `finished_window_secs`.
+    ///
+    /// The ids are picked first, so the per-row `run_events` subqueries run
+    /// only for the picked runs. Long-finished runs are never read, so one
+    /// call costs the same however much history the store holds.
+    pub fn watch_runs(
+        &self,
+        finished_window_secs: i64,
+        finished_limit: usize,
+    ) -> Result<Vec<RunSummary>, RunStoreError> {
+        let sql = format!(
+            "WITH picked(id) AS (
+                SELECT id FROM runs WHERE status NOT IN ({FINISHED_STATUSES})
+                UNION ALL
+                SELECT id FROM (
+                    SELECT id FROM runs
+                     WHERE status IN ({FINISHED_STATUSES})
+                       AND (julianday('now') - julianday(COALESCE(ended_at, started_at))) * 86400
+                            <= ?1
+                     ORDER BY started_at DESC, id DESC
+                     LIMIT ?2
+                )
+             )
+             {RUN_SUMMARY_SELECT}
+             WHERE r.id IN (SELECT id FROM picked)
+             {RUN_SUMMARY_ORDER}"
+        );
+        let limit = i64::try_from(finished_limit).unwrap_or(i64::MAX);
+        self.query_run_summaries(&sql, params![finished_window_secs, limit])
+    }
+
+    /// The newest `checklist` event of each run in `run_ids` whose detail
+    /// parses, keyed by run id, in one query (GitHub issue #290). Same
+    /// selection rule as [`latest_checklist`]: a malformed newer checklist
+    /// falls back to the next-newest one that parses. Runs with no such
+    /// event are absent from the map.
+    pub fn latest_checklists(
+        &self,
+        run_ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, ChecklistState>, RunStoreError> {
+        let mut out = std::collections::HashMap::new();
+        if run_ids.is_empty() {
+            return Ok(out);
+        }
+        let ids = serde_json::to_string(run_ids).expect("a list of integers serializes");
+        let mut stmt = self.conn.prepare(
+            "SELECT run_id, detail FROM run_events
+              WHERE kind = 'checklist'
+                AND run_id IN (SELECT value FROM json_each(?1))
+              ORDER BY run_id, at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![ids], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (run_id, detail) = row?;
+            if out.contains_key(&run_id) {
+                continue;
+            }
+            if let Some(state) = detail.as_deref().and_then(parse_checklist) {
+                out.insert(run_id, state);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run `sql` (a query over [`RUN_SUMMARY_SELECT`]'s columns) and map
+    /// each row to a [`RunSummary`].
+    fn query_run_summaries<P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+    ) -> Result<Vec<RunSummary>, RunStoreError> {
         let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map(params![kind, scope], |row| {
+        let rows = stmt.query_map(params, |row| {
             let status_str: String = row.get(4)?;
             // Forward-compat fallback: a status string this binary doesn't
             // recognize (e.g. written by a newer binary sharing the same DB)
@@ -10998,5 +11104,127 @@ mod tests {
                 "coordinator"
             ]
         );
+    }
+
+    // --- tm runs watch loading (GitHub issue #290) ---
+
+    /// Insert `count` runs with `status` on tickets `{prefix}-1..=count`,
+    /// all started and ended `days_ago` days ago, each with one `checklist`
+    /// event, in one statement so a test can seed thousands quickly.
+    fn seed_ended_runs(store: &RunStore, prefix: &str, status: &str, count: i64, days_ago: i64) {
+        store
+            .conn
+            .execute_batch(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+                 INSERT INTO runs (ticket, lane, status, worktree, started_at, ended_at, scope, kind)
+                 SELECT '{prefix}-' || i, 'backend', '{status}', '/tmp/wt',
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{days_ago} days'),
+                        strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{days_ago} days'),
+                        '{scope}', 'lane'
+                 FROM n;
+                 INSERT INTO run_events (run_id, at, kind, detail)
+                 SELECT id, started_at, 'checklist', '{{\"items\":[]}}'
+                   FROM runs WHERE ticket LIKE '{prefix}-%';",
+                scope = TEST_SCOPE,
+            ))
+            .unwrap();
+    }
+
+    fn finish_as(store: &RunStore, id: i64, status: RunStatus) {
+        store
+            .finish_run(
+                id,
+                &FinishRun {
+                    status,
+                    ..FinishRun::default()
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn watch_runs_skips_thousands_of_long_finished_runs() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        seed_ended_runs(&store, "OLD", "done", 3000, 30);
+        seed_ended_runs(&store, "WAIT", "blocked", 1, 30);
+        let recent = start_lane_with_pid(&store, "GH-1", None);
+        finish_as(&store, recent, RunStatus::Done);
+        start_lane_with_pid(&store, "GH-2", None);
+
+        let tickets: Vec<String> = store
+            .watch_runs(WATCH_FINISHED_WINDOW_SECS, WATCH_FINISHED_LIMIT)
+            .unwrap()
+            .into_iter()
+            .map(|run| run.ticket)
+            .collect();
+
+        assert_eq!(tickets, vec!["GH-2", "WAIT-1", "GH-1"]);
+    }
+
+    #[test]
+    fn watch_runs_keeps_only_the_newest_finished_runs_up_to_the_limit() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let oldest = start_lane_with_pid(&store, "GH-1", None);
+        finish_as(&store, oldest, RunStatus::Failed);
+        backdate(&store, oldest, 3, Some(2));
+        let middle = start_lane_with_pid(&store, "GH-2", None);
+        finish_as(&store, middle, RunStatus::Interrupted);
+        backdate(&store, middle, 2, Some(1));
+        let newest = start_lane_with_pid(&store, "GH-3", None);
+        finish_as(&store, newest, RunStatus::Done);
+
+        let ids: Vec<i64> = store
+            .watch_runs(WATCH_FINISHED_WINDOW_SECS, 2)
+            .unwrap()
+            .into_iter()
+            .map(|run| run.id)
+            .collect();
+
+        assert_eq!(ids, vec![newest, middle]);
+    }
+
+    #[test]
+    fn latest_checklists_returns_each_runs_newest_checklist_that_parses() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+        let first = start_lane_with_pid(&store, "GH-1", None);
+        let second = start_lane_with_pid(&store, "GH-2", None);
+        let unasked = start_lane_with_pid(&store, "GH-3", None);
+        let bare = start_lane_with_pid(&store, "GH-4", None);
+        let item =
+            |text: &str, done: bool| format!(r#"{{"items":[{{"text":"{text}","done":{done}}}]}}"#);
+        store
+            .add_event(first, "checklist", Some(&item("old", false)))
+            .unwrap();
+        store
+            .add_event(first, "checklist", Some(&item("new", true)))
+            .unwrap();
+        store
+            .add_event(second, "checklist", Some(&item("good", false)))
+            .unwrap();
+        store
+            .add_event(second, "checklist", Some("not json"))
+            .unwrap();
+        store
+            .add_event(unasked, "checklist", Some(&item("skip", false)))
+            .unwrap();
+        store.add_event(bare, "start", None).unwrap();
+
+        let checklists = store.latest_checklists(&[first, second, bare]).unwrap();
+
+        assert_eq!(checklists.len(), 2);
+        assert_eq!(checklists[&first].items[0].text, "new");
+        assert!(checklists[&first].items[0].done);
+        assert_eq!(checklists[&second].items[0].text, "good");
+    }
+
+    #[test]
+    fn latest_checklists_of_no_runs_is_empty() {
+        let dir = tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        assert!(store.latest_checklists(&[]).unwrap().is_empty());
     }
 }
