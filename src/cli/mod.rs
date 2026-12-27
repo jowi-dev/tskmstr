@@ -1487,6 +1487,14 @@ impl Prompter for RealPrompter {
 
 /// [`Prompter`] test double: returns canned answers from fixed queues and
 /// records every prompt message it was asked, in order.
+///
+/// When a queue runs dry, `prompt_line` returns the prompt's default,
+/// `confirm` returns `false`, `confirm_with_default` returns its default,
+/// and `prompt_password` panics. Every method panics once the prompter has
+/// been asked [`FakePrompter::MAX_PROMPTS`] times, because a prompt loop
+/// that retries until it gets a valid answer would otherwise spin forever
+/// on a rejected default and grow `messages` until the machine runs out of
+/// memory.
 #[cfg(test)]
 pub struct FakePrompter {
     lines: std::collections::VecDeque<String>,
@@ -1505,8 +1513,13 @@ impl Default for FakePrompter {
 
 #[cfg(test)]
 impl FakePrompter {
-    /// A prompter with no queued answers; any prompt call will panic. Use the
-    /// `with_*` builders to queue answers a test expects to be consumed.
+    /// The number of prompts after which every prompt method panics. No
+    /// real flow asks anywhere near this many questions.
+    pub const MAX_PROMPTS: usize = 1000;
+
+    /// A prompter with no queued answers. Use the `with_*` builders to queue
+    /// answers a test expects to be consumed; see [`FakePrompter`] for what
+    /// each method returns once its queue is empty.
     pub fn new() -> Self {
         Self {
             lines: std::collections::VecDeque::new(),
@@ -1533,12 +1546,25 @@ impl FakePrompter {
         self.confirms.push_back(answer);
         self
     }
+
+    /// Record `message`, panicking once [`Self::MAX_PROMPTS`] prompts have
+    /// been asked, since only a runaway retry loop gets that far.
+    fn record(&mut self, message: &str) {
+        self.messages.push(message.to_string());
+        assert!(
+            self.messages.len() < Self::MAX_PROMPTS,
+            "FakePrompter: prompted {} times, last with {message:?}; a prompt \
+             loop is probably retrying a rejected default forever. Queue the \
+             answers this flow asks for.",
+            Self::MAX_PROMPTS,
+        );
+    }
 }
 
 #[cfg(test)]
 impl Prompter for FakePrompter {
     fn prompt_line(&mut self, message: &str, default: &str) -> io::Result<String> {
-        self.messages.push(message.to_string());
+        self.record(message);
         Ok(self
             .lines
             .pop_front()
@@ -1546,7 +1572,7 @@ impl Prompter for FakePrompter {
     }
 
     fn prompt_password(&mut self, message: &str) -> io::Result<String> {
-        self.messages.push(message.to_string());
+        self.record(message);
         Ok(self
             .passwords
             .pop_front()
@@ -1554,12 +1580,12 @@ impl Prompter for FakePrompter {
     }
 
     fn confirm(&mut self, message: &str) -> io::Result<bool> {
-        self.messages.push(message.to_string());
+        self.record(message);
         Ok(self.confirms.pop_front().unwrap_or(false))
     }
 
     fn confirm_with_default(&mut self, message: &str, default: bool) -> io::Result<bool> {
-        self.messages.push(message.to_string());
+        self.record(message);
         Ok(self.confirms.pop_front().unwrap_or(default))
     }
 }
@@ -1687,6 +1713,26 @@ mod tests {
                 .expect("should answer")
         );
         assert_eq!(prompter.messages, vec!["proceed?".to_string()]);
+    }
+
+    /// A retry loop fed the fallback default forever used to grow
+    /// `messages` until the kernel OOM-killed the test binary.
+    #[test]
+    #[should_panic(expected = "FakePrompter: prompted 1000 times")]
+    fn fake_prompter_panics_when_a_retry_loop_never_stops_prompting() {
+        let mut prompter = FakePrompter::new();
+        loop {
+            let _ = prompter.prompt_line("Lane model; blank to leave unset", "bad-model");
+        }
+    }
+
+    #[test]
+    fn fake_prompter_answers_up_to_the_prompt_limit() {
+        let mut prompter = FakePrompter::new();
+        for _ in 0..FakePrompter::MAX_PROMPTS - 1 {
+            prompter.prompt_line("name?", "x").expect("should answer");
+        }
+        assert_eq!(prompter.messages.len(), FakePrompter::MAX_PROMPTS - 1);
     }
 
     #[test]
