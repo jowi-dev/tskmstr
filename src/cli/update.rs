@@ -327,7 +327,7 @@ fn reconcile_config_keys(
 /// nested key renders as a `[work.merge]` header, not `[work]` +
 /// `[work.merge]`). Returns `false` and leaves `doc` untouched when the key
 /// already has a value or a parent on the path isn't a table.
-fn set_missing_key(doc: &mut DocumentMut, path: &[&str], val: DefaultValue) -> bool {
+pub(crate) fn set_missing_key(doc: &mut DocumentMut, path: &[&str], val: DefaultValue) -> bool {
     let Some((last, tables)) = path.split_last() else {
         return false;
     };
