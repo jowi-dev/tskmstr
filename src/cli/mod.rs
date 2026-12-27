@@ -200,7 +200,13 @@ pub enum Command {
     /// by how much it needs you, under a per-project counts strip (polls the
     /// local run db; see docs/decisions/0009-cross-project-overview.md).
     /// `Tab` switches to and from `tm runs watch`.
-    Overview,
+    Overview {
+        /// Print the rows once as a versioned JSON document and exit,
+        /// instead of opening the screen. Each row's stage comes from the
+        /// same loader the screen uses (see the README for the fields).
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect and record autonomous lane runs (local SQLite; see
     /// docs/decisions/0001-run-state.md).
     #[command(args_conflicts_with_subcommands = true)]
@@ -4073,7 +4079,19 @@ mod tests {
     #[test]
     fn parses_overview() {
         let cli = Cli::try_parse_from(["tm", "overview"]).expect("should parse");
-        assert!(matches!(cli.command, Some(Command::Overview)));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Overview { json: false })
+        ));
+    }
+
+    #[test]
+    fn parses_overview_json() {
+        let cli = Cli::try_parse_from(["tm", "overview", "--json"]).expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Overview { json: true })
+        ));
     }
 
     #[test]

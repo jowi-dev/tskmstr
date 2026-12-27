@@ -243,7 +243,7 @@ fn dispatch(command: Command) -> Result<(), Box<dyn std::error::Error>> {
             html,
         } => run_graph(epic, json, mermaid, html, &paths, &keychain, env_token),
         Command::Board => run_board(&paths, &keychain, env_token),
-        Command::Overview => run_overview(),
+        Command::Overview { json } => run_overview(json),
         Command::Runs {
             kind,
             by_outcome,
@@ -3618,10 +3618,24 @@ fn autopilot_deps(
     }
 }
 
-/// `tm overview`: the cross-project attention queue (GitHub issue #83).
-fn run_overview() -> Result<(), Box<dyn std::error::Error>> {
+/// `tm overview`: the cross-project attention queue (GitHub issue #83), or
+/// with `json` its rows printed once as JSON (GitHub issue #284).
+fn run_overview(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let db_path = resolve_run_db_path();
     let store = tskmstr::runs::RunStore::open(&db_path)?;
+    if json {
+        // Load once on this thread. watch_deps would also spawn the TUI's
+        // worker-thread loaders, which a single print never uses.
+        let repo_roots = repo_root_cache();
+        tskmstr::cli::overview::run(
+            &store,
+            chat_reader().as_ref(),
+            &|worktree| repo_roots.resolve(worktree),
+            unix_now(),
+            &mut std::io::stdout().lock(),
+        )?;
+        return Ok(());
+    }
     let config = config::load(&default_config_paths()).ok();
     tskmstr::tui::event::run_overview(watch_deps(store, db_path, config.as_ref()))?;
     Ok(())
