@@ -22,10 +22,6 @@ use crate::work::thatch_chat::{ThatchRunner, lanes_awaiting_reply};
 /// meaning of a field bumps it.
 pub const OVERVIEW_SCHEMA_VERSION: u32 = 1;
 
-/// A `running` run whose heartbeat is older than this many seconds reads as
-/// [`Stage::Stuck`] (see [`overview::join_rows`]).
-pub const STALE_HEARTBEAT_SECS: i64 = crate::tui::ui::STALE_HEARTBEAT_SECS;
-
 /// Builds the overview's rows from `store`, in attention order: one row per
 /// `(scope, ticket)` for the tickets still in flight (see
 /// [`RunStore::active_overview_runs`]). Older runs are never read, so a
@@ -50,7 +46,7 @@ pub fn load_rows(
     Ok(overview::join_rows(
         &runs,
         &overview::TrackerSignals::default(),
-        STALE_HEARTBEAT_SECS,
+        crate::tui::ui::STALE_HEARTBEAT_SECS,
         from_worktree,
     ))
 }
