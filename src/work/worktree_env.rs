@@ -74,9 +74,11 @@ pub enum InvalidEntry {
     /// The key is not a shell variable name, so an `export` line cannot
     /// set it.
     BadKey,
-    /// The template has a `{` with no matching `}`, or names a placeholder
-    /// tm does not know.
+    /// The template names a placeholder tm does not know.
     UnknownPlaceholder(String),
+    /// The template has a `{` with no closing `}`. Holds the template from
+    /// that `{` to its end.
+    UnclosedBrace(String),
 }
 
 impl std::fmt::Display for InvalidEntry {
@@ -90,6 +92,9 @@ impl std::fmt::Display for InvalidEntry {
                 f,
                 "unknown placeholder `{{{name}}}`; the known placeholders are {{worktree_hash}} and {{worktree_name}}"
             ),
+            InvalidEntry::UnclosedBrace(rest) => {
+                write!(f, "`{rest}` has a `{{` with no closing `}}`")
+            }
         }
     }
 }
@@ -108,7 +113,7 @@ pub fn validate(key: &str, template: &str) -> Result<(), InvalidEntry> {
     while let Some(open) = rest.find('{') {
         let after = &rest[open + 1..];
         let Some(close) = after.find('}') else {
-            return Err(InvalidEntry::UnknownPlaceholder(after.to_string()));
+            return Err(InvalidEntry::UnclosedBrace(rest[open..].to_string()));
         };
         let name = &after[..close];
         if !PLACEHOLDERS.contains(&name) {
@@ -247,9 +252,11 @@ mod tests {
         );
         assert_eq!(
             validate("DB", "x_{worktree_hash"),
-            Err(InvalidEntry::UnknownPlaceholder(
-                "worktree_hash".to_string()
-            ))
+            Err(InvalidEntry::UnclosedBrace("{worktree_hash".to_string()))
+        );
+        assert_eq!(
+            InvalidEntry::UnclosedBrace("{worktree_hash".to_string()).to_string(),
+            "`{worktree_hash` has a `{` with no closing `}`"
         );
     }
 
