@@ -27,6 +27,7 @@ pulldown-cmark = { version = "0.13.4", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled"] }
 libc = "0.2"
 tempfile = "3"
+sha2 = "0.10"
 
 [dev-dependencies]
 httpmock = "0.7"

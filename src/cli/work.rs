@@ -1368,6 +1368,7 @@ pub fn new(
             branch_name,
             from_base,
             &ctx.config.copy_dirs,
+            &ctx.config.worktree_env,
         )? {
             writeln!(out, "{message}")?;
         }
@@ -1811,6 +1812,7 @@ mod tests {
             memory: crate::config::MemoryConfig::default(),
             copy_dirs: Vec::new(),
             agent_env: BTreeMap::new(),
+            worktree_env: Default::default(),
         }
     }
 
