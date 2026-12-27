@@ -176,6 +176,26 @@ pub const EXPECTED_CONFIG_KEYS: &[ExpectedConfigKey] = &[
             super::BackendKind::Jira => None,
         },
     },
+    // GitHub issue #286: the other two transitions, so a repo onboarded by
+    // `tm init --yes` moves its tickets at create and merge too.
+    ExpectedConfigKey {
+        path: &["status_on_create"],
+        since_schema_version: 2,
+        severity: KeySeverity::Recommended,
+        suggested_default: |backend| match backend {
+            super::BackendKind::Github => Some(DefaultValue::Str("To Do")),
+            super::BackendKind::Jira => None,
+        },
+    },
+    ExpectedConfigKey {
+        path: &["status_on_merge"],
+        since_schema_version: 2,
+        severity: KeySeverity::Recommended,
+        suggested_default: |backend| match backend {
+            super::BackendKind::Github => Some(DefaultValue::Str("Done")),
+            super::BackendKind::Jira => None,
+        },
+    },
     // GitHub issue #112: absent means `true` already; writing it makes the
     // audit gate visible in the repo's config. The gate defaults on for
     // Jira too; only the nag is GitHub-only, matching the keys above.
@@ -360,6 +380,28 @@ mod tests {
         assert_eq!(
             (key.suggested_default)(BackendKind::Github),
             Some(DefaultValue::Str("In Progress"))
+        );
+        assert_eq!((key.suggested_default)(BackendKind::Jira), None);
+    }
+
+    #[test]
+    fn status_on_create_is_recommended_with_a_github_only_default() {
+        let key = expected(&["status_on_create"]);
+        assert_eq!(key.severity, KeySeverity::Recommended);
+        assert_eq!(
+            (key.suggested_default)(BackendKind::Github),
+            Some(DefaultValue::Str("To Do"))
+        );
+        assert_eq!((key.suggested_default)(BackendKind::Jira), None);
+    }
+
+    #[test]
+    fn status_on_merge_is_recommended_with_a_github_only_default() {
+        let key = expected(&["status_on_merge"]);
+        assert_eq!(key.severity, KeySeverity::Recommended);
+        assert_eq!(
+            (key.suggested_default)(BackendKind::Github),
+            Some(DefaultValue::Str("Done"))
         );
         assert_eq!((key.suggested_default)(BackendKind::Jira), None);
     }

@@ -24,6 +24,7 @@ use toml_edit::{DocumentMut, Item, Table, value};
 use crate::agent::{AgentInvocation, AgentRunner, InvocationInputs, RunMode};
 use crate::config::{
     self, AgentKind, BackendKind, Config, ConfigError, ConfigPaths, GlobalConfigSeed,
+    manifest::{self, DefaultValue},
 };
 use crate::github::gh_cli::GhCli;
 use crate::keychain::{KeychainError, KeychainStore};
@@ -264,8 +265,9 @@ pub fn run_init(
         .map(|(path, _)| path.clone())
         .collect();
 
-    status_on_pr_step(
-        backend,
+    status_transitions_step(backend, yes, fresh, &mut doc, &repo_config_path, prompter)?;
+    merge_model_step(
+        ctx.runner,
         yes,
         fresh,
         &mut doc,
@@ -273,6 +275,7 @@ pub fn run_init(
         prompter,
         out,
     )?;
+    fill_registered_defaults(backend, fresh, &mut doc);
 
     let sections = [
         SessionSection {
@@ -1150,27 +1153,152 @@ fn agent_sets(doc: &DocumentMut, key: &str) -> bool {
         .is_some_and(|agent| agent.contains_key(key))
 }
 
-/// The GitHub-backend default for `status_on_pr`: the "In Review" workflow
-/// status whose `tm:status/in-review` label `tm init` just created, so the
-/// value names a status the board already has.
-const GITHUB_STATUS_ON_PR_DEFAULT: &str = "In Review";
+/// The four `status_on_*` keys, in the order a ticket meets them, each with
+/// the question its prompt asks.
+const STATUS_TRANSITIONS: [(&str, &str); 4] = [
+    (
+        "status_on_create",
+        "Status to move a ticket to when `tm ticket create` makes it",
+    ),
+    (
+        "status_on_run_start",
+        "Status to move a ticket to when a run starts on it",
+    ),
+    (
+        "status_on_pr",
+        "Status to move a ticket to when its PR opens",
+    ),
+    (
+        "status_on_merge",
+        "Status to move a ticket to when its PR merges",
+    ),
+];
 
-/// Ask whether to wire `status_on_pr` — the workflow status a ticket moves to
-/// when `tm pr create` opens its PR — into the repo-local config (GitHub issue
-/// #50). Without it a freshly onboarded repo opens PRs that associate tickets
-/// correctly yet leave the board unmoved, because
-/// [`config::Config::status_on_pr`] defaults to "leave the ticket alone".
+/// The status name the registry suggests for `key` on `backend`
+/// ([`manifest::EXPECTED_CONFIG_KEYS`]), or `None` when the backend's status
+/// names are its own (Jira). Reading the registry keeps `tm init`, `tm check`
+/// and `tm update` on one set of defaults.
+fn registered_status_default(backend: BackendKind, key: &str) -> Option<&'static str> {
+    manifest::EXPECTED_CONFIG_KEYS
+        .iter()
+        .find(|expected| expected.path == [key])
+        .and_then(|expected| (expected.suggested_default)(backend))
+        .and_then(|default| match default {
+            DefaultValue::Str(status) => Some(status),
+            DefaultValue::Bool(_) => None,
+        })
+}
+
+/// Ask whether to wire the four `status_on_*` transitions (GitHub issues #50
+/// and #286): the workflow statuses a ticket moves to when `tm ticket create`
+/// makes it, when a run starts on it, when `tm pr create` opens its PR, and
+/// when its PR merges. Without them a freshly onboarded repo creates, starts
+/// and merges tickets that never move on the board, because each
+/// [`config::Config`] `status_on_*` field defaults to "leave the ticket
+/// alone".
 ///
-/// On a `fresh` onboarding, GitHub offers "In Review" (the label init just
-/// created) as the default; other backends prompt for a free-text status name
-/// with no default. On a re-run of a repo that has no `status_on_pr` set the
-/// prompt defaults to "no" — a review pass never injects the key without
-/// explicit confirmation. Under `--yes`, a fresh GitHub onboarding writes the
-/// default non-interactively; other backends, and every re-run, are skipped —
-/// there is no safe status name to assume for them. An already-set value is
-/// offered as the default and never silently overwritten.
-fn status_on_pr_step(
+/// One confirmation covers all four, then each key gets its own prompt; a
+/// blank answer leaves that key unset. On a `fresh` onboarding, GitHub offers
+/// the registry's status names (To Do, In Progress, In Review, Done: the
+/// labels `tm init` creates) as defaults; Jira offers none, because its
+/// workflow names are the board's own. On a re-run an absent key defaults to
+/// blank and the confirmation defaults to "no" unless some key is already
+/// set, so a review pass never injects a key without explicit input. Under
+/// `--yes`, a fresh GitHub onboarding writes every default
+/// non-interactively; Jira and every re-run are skipped. An already-set
+/// value is offered as the default and never silently overwritten.
+fn status_transitions_step(
     backend: BackendKind,
+    yes: bool,
+    fresh: bool,
+    doc: &mut DocumentMut,
+    repo_config_path: &Path,
+    prompter: &mut dyn Prompter,
+) -> Result<(), InitCliError> {
+    let existing: Vec<Option<String>> = STATUS_TRANSITIONS
+        .iter()
+        .map(|(key, _)| str_at(doc, &[key]).map(str::to_string))
+        .collect();
+    // A default is offered only on a fresh onboarding; see the doc comment.
+    let fresh_default = |key: &str| {
+        if fresh {
+            registered_status_default(backend, key)
+        } else {
+            None
+        }
+    };
+
+    if yes {
+        for ((key, _), current) in STATUS_TRANSITIONS.iter().zip(&existing) {
+            if current.is_none()
+                && let Some(status) = fresh_default(key)
+            {
+                set_str(doc, &[], key, status, repo_config_path)?;
+            }
+        }
+        return Ok(());
+    }
+
+    let default_confirm = existing.iter().any(Option::is_some)
+        || (fresh && registered_status_default(backend, "status_on_pr").is_some());
+    if !ask_confirm(
+        false,
+        prompter,
+        "Wire ticket status transitions (status_on_create, status_on_run_start, \
+         status_on_pr, status_on_merge), so tickets move as their work progresses?",
+        default_confirm,
+    )? {
+        return Ok(());
+    }
+
+    for ((key, question), current) in STATUS_TRANSITIONS.iter().zip(existing) {
+        let default = current
+            .clone()
+            .or_else(|| fresh_default(key).map(str::to_string))
+            .unwrap_or_default();
+        let answer = prompter.prompt_line(
+            &format!("{question} ({key}); blank to leave unset"),
+            &default,
+        )?;
+        let status = answer.trim();
+        if !status.is_empty() && current.as_deref() != Some(status) {
+            set_str(doc, &[], key, status, repo_config_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fill every other registered key ([`manifest::EXPECTED_CONFIG_KEYS`]) that
+/// has a suggested default for `backend` and is still absent, on a fresh
+/// onboarding only (GitHub issue #286). This is what keeps `tm init --yes`
+/// in step with `tm check`: a key registered later is written here with no
+/// new question. The `status_on_*` keys are skipped, because
+/// [`status_transitions_step`] asks about them and a declined answer must
+/// stay declined.
+fn fill_registered_defaults(backend: BackendKind, fresh: bool, doc: &mut DocumentMut) {
+    if !fresh {
+        return;
+    }
+    for key in manifest::EXPECTED_CONFIG_KEYS {
+        if STATUS_TRANSITIONS
+            .iter()
+            .any(|(status_key, _)| key.path == [*status_key])
+        {
+            continue;
+        }
+        if let Some(default) = (key.suggested_default)(backend) {
+            super::update::set_missing_key(doc, key.path, default);
+        }
+    }
+}
+
+/// Ask for `[work.merge] model`, the model a rebase conflict session uses
+/// (GitHub issue #286). A fresh onboarding offers the runner's built-in
+/// default, and `--yes` writes it; a re-run offers the existing value, or
+/// blank when there is none, and `--yes` on a re-run writes nothing. A blank
+/// answer leaves the key unset.
+fn merge_model_step(
+    runner: &dyn AgentRunner,
     yes: bool,
     fresh: bool,
     doc: &mut DocumentMut,
@@ -1178,51 +1306,20 @@ fn status_on_pr_step(
     prompter: &mut dyn Prompter,
     out: &mut dyn Write,
 ) -> Result<(), InitCliError> {
-    let existing = str_at(doc, &["status_on_pr"]).map(str::to_string);
-    let is_github = matches!(backend, BackendKind::Github);
-
-    if yes {
-        // Scripted setup takes the GitHub default on a fresh onboarding and
-        // skips other backends and re-runs, which have no safe status name to
-        // assume. An already-set value is left as-is.
-        if is_github && fresh && existing.is_none() {
-            set_str(
-                doc,
-                &[],
-                "status_on_pr",
-                GITHUB_STATUS_ON_PR_DEFAULT,
-                repo_config_path,
-            )?;
-        }
+    let existing = str_at(doc, &["work", "merge", "model"]).map(str::to_string);
+    if yes && !fresh {
         return Ok(());
     }
-
-    let default_confirm = existing.is_some() || (is_github && fresh);
-    if !ask_confirm(
-        false,
-        prompter,
-        "Wire status_on_pr, so tickets move to this status when `tm pr create` opens their PR?",
-        default_confirm,
-    )? {
-        return Ok(());
+    let prompt = ModelPrompt {
+        label: "Merge conflict session model",
+        section: "[work.merge]",
+        offer_builtin: fresh,
+    };
+    if let Some(model) = ask_model(runner, yes, prompter, out, existing.as_deref(), &prompt)?
+        && existing.as_deref() != Some(model.as_str())
+    {
+        set_str(doc, &["work", "merge"], "model", &model, repo_config_path)?;
     }
-
-    let default_status = existing.unwrap_or_else(|| {
-        if is_github {
-            GITHUB_STATUS_ON_PR_DEFAULT.to_string()
-        } else {
-            String::new()
-        }
-    });
-    let status = ask_required(
-        false,
-        prompter,
-        out,
-        "Status to move a ticket to when its PR opens",
-        &default_status,
-        "the status_on_pr status",
-    )?;
-    set_str(doc, &[], "status_on_pr", &status, repo_config_path)?;
     Ok(())
 }
 
@@ -1252,35 +1349,47 @@ fn ask_required(
     }
 }
 
-/// Ask for the lane's `model`, runner-aware (GitHub issue #51). Returns the
-/// value to write into the lane, or `None` to leave `model` unset. The
-/// spelling help comes from the runner's [`AgentRunner::lane_model_prompt`];
-/// the offered default is the existing value, else the runner's built-in
+/// What [`ask_model`] asks about: the prompt's label, the config section
+/// named when the key is left unset, and whether an absent key offers the
+/// runner's built-in default (otherwise blank).
+struct ModelPrompt {
+    label: &'static str,
+    section: &'static str,
+    offer_builtin: bool,
+}
+
+/// Ask for a section's `model`, runner-aware (GitHub issue #51). Returns the
+/// value to write, or `None` to leave `model` unset. The spelling help comes
+/// from the runner's [`AgentRunner::lane_model_prompt`]; the offered default
+/// is the existing value, else (with `offer_builtin`) the runner's built-in
 /// default (`crate::config::AgentKind::builtin_models`, GitHub issue #143).
 /// With `yes`, takes that default. An empty interactive answer leaves the
 /// key unset, with a printed note on what runs will use instead.
-fn ask_lane_model(
+fn ask_model(
     runner: &dyn AgentRunner,
     yes: bool,
     prompter: &mut dyn Prompter,
     out: &mut dyn Write,
     existing: Option<&str>,
+    prompt: &ModelPrompt,
 ) -> Result<Option<String>, InitCliError> {
     let guidance = runner.lane_model_prompt();
+    let builtin = crate::work::model::builtin_default_model(runner);
     let default = existing
-        .unwrap_or_else(|| crate::work::model::builtin_default_model(runner))
+        .or(prompt.offer_builtin.then_some(builtin))
+        .unwrap_or_default()
         .to_string();
     if yes {
-        return Ok(Some(default));
+        return Ok((!default.is_empty()).then_some(default));
     }
     loop {
         let answer = prompter.prompt_line(
-            &format!("Lane model ({}); blank to leave unset", guidance.help),
+            &format!("{} ({}); blank to leave unset", prompt.label, guidance.help),
             &default,
         )?;
         let trimmed = answer.trim();
         if trimmed.is_empty() {
-            print_model_unset_consequence(runner, out)?;
+            print_model_unset_consequence(runner, prompt.section, out)?;
             return Ok(None);
         }
         match runner.validate_lane_model(trimmed) {
@@ -1290,19 +1399,22 @@ fn ask_lane_model(
     }
 }
 
-/// Print the consequence of leaving a lane's `model` unset (GitHub issue
-/// #51): the run resolves its model through the rest of the chain (GitHub
+/// Print the consequence of leaving `section`'s `model` unset (GitHub issue
+/// #51): the launch resolves its model through the rest of the chain (GitHub
 /// issue #143, [`crate::work::model`]).
-fn print_model_unset_consequence(runner: &dyn AgentRunner, out: &mut dyn Write) -> io::Result<()> {
+fn print_model_unset_consequence(
+    runner: &dyn AgentRunner,
+    section: &str,
+    out: &mut dyn Write,
+) -> io::Result<()> {
     writeln!(
         out,
-        "Leaving [work.lanes] `model` unset; runs will use [work] default_model, \
+        "Leaving {section} `model` unset; runs will use [work] default_model, \
          else [agent.{}] default_model, else `{}`.",
         runner.name(),
         crate::work::model::builtin_default_model(runner)
     )
 }
-
 /// The starter assets a [`lane_step`] run produces: lane-prompt skeletons
 /// (a newly configured lane's, plus any already-configured lane whose prompt
 /// file is missing — see [`audit_existing_lane_prompts`]) and subagent
@@ -1429,8 +1541,19 @@ fn lane_step(
         repo_config_path,
     )?;
 
-    if let Some(model) = ask_lane_model(ctx.runner, yes, prompter, out, existing_model.as_deref())?
-    {
+    let lane_model = ModelPrompt {
+        label: "Lane model",
+        section: "[work.lanes]",
+        offer_builtin: true,
+    };
+    if let Some(model) = ask_model(
+        ctx.runner,
+        yes,
+        prompter,
+        out,
+        existing_model.as_deref(),
+        &lane_model,
+    )? {
         set_str(doc, &lane_path, "model", &model, repo_config_path)?;
     }
 
@@ -2230,6 +2353,106 @@ mod tests {
         assert_eq!(config.status_on_pr.as_deref(), Some("In Review"));
     }
 
+    /// Parity with `tm check` (GitHub issue #286): every recommended key the
+    /// registry has a GitHub default for is one a fresh `tm init --yes`
+    /// writes, with that default. A key registered later without teaching
+    /// init about it fails here.
+    #[test]
+    fn github_flow_yes_writes_every_registered_key_with_a_github_default() {
+        let env = test_env();
+        let gh = FakeGhCli::new();
+        let keychain = InMemoryKeychain::empty();
+        let ctx = github_ctx(&env, &gh, &keychain);
+
+        let mut out = Vec::new();
+        run_init(&ctx, true, &mut FakePrompter::new(), &mut out).expect("init should succeed");
+
+        let repo_text = std::fs::read_to_string(env.paths.repo.as_ref().unwrap()).expect("read");
+        let doc: DocumentMut = repo_text.parse().expect("written config parses");
+        for key in crate::config::manifest::EXPECTED_CONFIG_KEYS {
+            let Some(default) = (key.suggested_default)(BackendKind::Github) else {
+                continue;
+            };
+            let written = key
+                .path
+                .iter()
+                .try_fold(doc.as_item(), |item, name| item.get(name))
+                .and_then(Item::as_value)
+                .map(|value| value.to_string());
+            assert_eq!(
+                written.as_deref().map(str::trim),
+                Some(default.to_string().as_str()),
+                "{} missing or different in: {repo_text}",
+                key.dotted()
+            );
+        }
+    }
+
+    #[test]
+    fn github_flow_yes_writes_all_four_status_keys() {
+        let env = test_env();
+        let gh = FakeGhCli::new();
+        let keychain = InMemoryKeychain::empty();
+        let ctx = github_ctx(&env, &gh, &keychain);
+
+        let mut out = Vec::new();
+        run_init(&ctx, true, &mut FakePrompter::new(), &mut out).expect("init should succeed");
+
+        let config = config::load(&env.paths).expect("written config should load");
+        assert_eq!(config.status_on_create.as_deref(), Some("To Do"));
+        assert_eq!(config.status_on_run_start.as_deref(), Some("In Progress"));
+        assert_eq!(config.status_on_pr.as_deref(), Some("In Review"));
+        assert_eq!(config.status_on_merge.as_deref(), Some("Done"));
+    }
+
+    #[test]
+    fn github_flow_yes_writes_work_merge_model_with_the_runner_default() {
+        let env = test_env();
+        let gh = FakeGhCli::new();
+        let keychain = InMemoryKeychain::empty();
+        let ctx = github_ctx(&env, &gh, &keychain);
+
+        let mut out = Vec::new();
+        run_init(&ctx, true, &mut FakePrompter::new(), &mut out).expect("init should succeed");
+
+        let repo_text = std::fs::read_to_string(env.paths.repo.as_ref().unwrap()).expect("read");
+        let doc: DocumentMut = repo_text.parse().expect("written config parses");
+        assert_eq!(
+            str_at(&doc, &["work", "merge", "model"]),
+            Some(crate::work::model::builtin_default_model(&ClaudeRunner)),
+            "merge model in: {repo_text}"
+        );
+    }
+
+    #[test]
+    fn rerun_never_overwrites_existing_status_or_merge_model_keys() {
+        let env = test_env();
+        let gh = FakeGhCli::new();
+        let keychain = InMemoryKeychain::empty();
+        let ctx = github_ctx(&env, &gh, &keychain);
+        let original = "schema_version = 2\n\
+                        status_on_create = \"Backlog\"\n\
+                        status_on_merge = \"Shipped\"\n\n\
+                        [backend]\nprovider = \"github\"\n\n\
+                        [backend.github]\nrepo = \"jowi-dev/widget\"\n\n\
+                        [work.merge]\nmodel = \"sonnet\"\n";
+        std::fs::write(env.paths.repo.as_ref().unwrap(), original).expect("seed");
+
+        // Interactive: accept every default, so existing values are offered
+        // back and kept.
+        let mut out = Vec::new();
+        run_init(&ctx, false, &mut FakePrompter::new(), &mut out).expect("init should succeed");
+
+        let config = config::load(&env.paths).expect("written config should load");
+        assert_eq!(config.status_on_create.as_deref(), Some("Backlog"));
+        assert_eq!(config.status_on_merge.as_deref(), Some("Shipped"));
+        let repo_text = std::fs::read_to_string(env.paths.repo.as_ref().unwrap()).expect("read");
+        assert!(
+            repo_text.contains("model = \"sonnet\""),
+            "merge model kept: {repo_text}"
+        );
+    }
+
     #[test]
     fn github_flow_custom_status_on_pr_is_written() {
         let env = test_env();
@@ -2238,19 +2461,26 @@ mod tests {
         let ctx = github_ctx(&env, &gh, &keychain);
 
         // Decline the lane so the prompt_line queue is just backend, slug, and
-        // the status_on_pr status.
+        // the four status_on_* statuses in order (create, run start, PR,
+        // merge).
         let mut prompter = FakePrompter::new()
             .with_line("github")
             .with_line("jowi-dev/widget")
+            .with_line("Backlog")
+            .with_line("Doing")
             .with_line("Ready for Review")
+            .with_line("Shipped")
             .with_confirm(true) // create labels
             .with_confirm(false) // configure a work lane
-            .with_confirm(true); // wire status_on_pr
+            .with_confirm(true); // wire the status transitions
         let mut out = Vec::new();
         run_init(&ctx, false, &mut prompter, &mut out).expect("init should succeed");
 
         let config = config::load(&env.paths).expect("written config should load");
+        assert_eq!(config.status_on_create.as_deref(), Some("Backlog"));
+        assert_eq!(config.status_on_run_start.as_deref(), Some("Doing"));
         assert_eq!(config.status_on_pr.as_deref(), Some("Ready for Review"));
+        assert_eq!(config.status_on_merge.as_deref(), Some("Shipped"));
     }
 
     #[test]
@@ -2303,21 +2533,28 @@ mod tests {
         let ctx = jira_ctx(&env, &gh, &keychain);
         write_jira_global(&env.paths.global);
 
-        // Decline the lane so the only prompt_line after the Jira fields is the
-        // status_on_pr free-text status.
+        // Decline the lane so the prompt_lines after the Jira fields are the
+        // four free-text statuses (create, run start, PR, merge). Jira offers
+        // no defaults, and a blank answer leaves its key unset.
         let mut prompter = FakePrompter::new()
             .with_line("jira")
             .with_line("https://example.atlassian.net")
             .with_line("dev@example.com")
             .with_line("PROJ")
+            .with_line("")
+            .with_line("")
             .with_line("Code Review")
+            .with_line("")
             .with_confirm(false) // configure a work lane
-            .with_confirm(true); // wire status_on_pr
+            .with_confirm(true); // wire the status transitions
         let mut out = Vec::new();
         run_init(&ctx, false, &mut prompter, &mut out).expect("init should succeed");
 
         let config = config::load(&env.paths).expect("written config should load");
         assert_eq!(config.status_on_pr.as_deref(), Some("Code Review"));
+        assert_eq!(config.status_on_create, None, "blank answer stays unset");
+        assert_eq!(config.status_on_run_start, None);
+        assert_eq!(config.status_on_merge, None);
     }
 
     fn ok_jira_factory(_cfg: &Config, _token: &str) -> Box<dyn TicketProvider> {
@@ -2580,10 +2817,15 @@ mod tests {
         let keychain = InMemoryKeychain::empty();
         let ctx = github_ctx(&env, &gh, &keychain);
 
-        // Confirms pop in order: labels yes, lane no, status_on_pr no, then
-        // each session (create/review_watch/audit) declined — a fresh repo
-        // defaults them on, so writing no work section means declining all.
+        // Confirms pop in order: labels yes, lane no, status transitions no,
+        // then each session (create/review_watch/audit) declined — a fresh
+        // repo defaults them on, so writing no work section means declining
+        // all. Lines: backend, slug, then a blank [work.merge] model, which a
+        // fresh repo would otherwise fill with the runner's default.
         let mut prompter = FakePrompter::new()
+            .with_line("github")
+            .with_line("jowi-dev/widget")
+            .with_line("")
             .with_confirm(true)
             .with_confirm(false)
             .with_confirm(false)
@@ -2795,10 +3037,10 @@ mod tests {
         let ctx = github_ctx(&env, &gh, &keychain);
 
         // Lines pop in question order: backend, slug, lane name/repo/branch/
-        // prompt file/model, status_on_pr (defaulted on for a fresh GitHub
-        // repo), the three session dirs (create/review_watch/audit, defaulted
-        // on for a fresh repo), then the runner question twice (invalid, then
-        // valid).
+        // prompt file/model, the four status_on_* statuses (defaulted on for
+        // a fresh GitHub repo), the [work.merge] model, the three session
+        // dirs (create/review_watch/audit, defaulted on for a fresh repo),
+        // then the runner question twice (invalid, then valid).
         let mut prompter = FakePrompter::new()
             .with_line("github")
             .with_line("jowi-dev/widget")
@@ -2807,7 +3049,11 @@ mod tests {
             .with_line("main")
             .with_line(".tskmstr/prompts/repo-lane.md")
             .with_line("fable") // lane model
+            .with_line("To Do") // status_on_create
+            .with_line("In Progress") // status_on_run_start
             .with_line("In Review") // status_on_pr
+            .with_line("Done") // status_on_merge
+            .with_line("fable") // [work.merge] model
             .with_line(".")
             .with_line(".")
             .with_line(".")
@@ -2845,6 +3091,10 @@ mod tests {
             .with_line("main")
             .with_line(".tskmstr/prompts/repo-lane.md")
             .with_line("fable") // lane model
+            // A re-run with no status keys set defaults the transitions
+            // confirmation to no, so no status lines are asked for. The
+            // absent [work.merge] model is offered blank on a re-run.
+            .with_line("") // [work.merge] model
             .with_line("claude");
         let mut out = Vec::new();
         run_init(&ctx, false, &mut prompter, &mut out).expect("init should succeed");
@@ -2908,7 +3158,7 @@ mod tests {
         let keychain = InMemoryKeychain::empty();
         let ctx = github_ctx(&env, &gh, &keychain);
 
-        // Confirms pop in order: labels yes, lane no, status_on_pr no, create
+        // Confirms pop in order: labels yes, lane no, status transitions no, create
         // no, review no, audit yes, audit thatch-scaffold no. Declining the
         // thatch scaffold makes audit fall back to its string `/ticket-audit`
         // prompt, whose missing skill is what this test asserts a warning about.
@@ -2967,7 +3217,7 @@ mod tests {
         let keychain = InMemoryKeychain::empty();
         let ctx = github_ctx(&env, &gh, &keychain);
 
-        // Confirms: labels yes, lane no, status_on_pr no, create no,
+        // Confirms: labels yes, lane no, status transitions no, create no,
         // review-watch yes, review-watch thatch-scaffold no, audit no.
         // Declining the scaffold makes review-watch fall back to its
         // `/bugbot-triage` prompt, whose missing skill this test asserts on.
@@ -3006,7 +3256,7 @@ mod tests {
         };
         ctx.hook_installer = &installer;
 
-        // Confirms: labels yes, lane no, status_on_pr no, create no,
+        // Confirms: labels yes, lane no, status transitions no, create no,
         // review-watch no, audit no, hooks yes.
         let mut prompter = FakePrompter::new()
             .with_confirm(true)
@@ -3053,7 +3303,7 @@ mod tests {
         let installer = |_out: &mut dyn Write| -> Result<(), String> { Err("boom".to_string()) };
         ctx.hook_installer = &installer;
 
-        // labels yes, lane no, status_on_pr no, create no, review-watch no,
+        // labels yes, lane no, status transitions no, create no, review-watch no,
         // audit no, hooks yes.
         let mut prompter = FakePrompter::new()
             .with_confirm(true)
@@ -3086,9 +3336,9 @@ mod tests {
         std::fs::write(repo_config, original).expect("write repo config");
 
         // Change the slug, then decline the write. This is a re-run of an
-        // existing file, so status_on_pr and each absent session section are
+        // existing file, so the status transitions and each absent session section are
         // offered (enable default off on a re-run) and declined. Confirms pop
-        // in order: labels yes, lane no, status_on_pr no, create no,
+        // in order: labels yes, lane no, status transitions no, create no,
         // review-watch no, audit no, write no.
         let mut prompter = FakePrompter::new()
             .with_line("github")
